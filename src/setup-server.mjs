@@ -27,7 +27,7 @@ export function setupServer({ port, status, configure, configureTranslation, con
     if (req.method === 'GET' && req.url === '/status') {
       res.setHeader('Content-Type','application/json; charset=utf-8'); return res.end(JSON.stringify(status()));
     }
-    const llmAction=req.url?.match(/^\/llm\/(provider|settings|delete|test|backfill|retry)$/)?.[1];
+    const llmAction=req.url?.match(/^\/llm\/(provider|settings|delete|test|backfill|retry|move)$/)?.[1];
     const outputAction=req.url==='/output'&&configureOutput;
     if (req.method === 'POST' && (req.url === '/setup' || (llmAction && configureTranslation) || outputAction)) {
       if (req.headers.origin !== origin || !req.headers['content-type']?.startsWith('application/x-www-form-urlencoded')) { res.writeHead(403); return res.end('Origin rejected'); }
@@ -68,7 +68,7 @@ ${info.output?`<section><h2>输出目录</h2><form method="post" action="/output
 <label class="wide">Obsidian 笔记库路径<input name="vault" required value="${escape(info.output.vault)}" placeholder="/Users/你的用户名/Documents/Obsidian"></label>
 <label>笔记子目录<input name="notes" required value="${escape(info.output.notes)}" placeholder="Inbox/X"></label>
 <label>图片子目录<input name="attachments" required value="${escape(info.output.attachments)}" placeholder="attachments/x"></label></div>
-<p><small>库路径支持绝对路径或 ~/；子目录相对于笔记库。中文译文与原文放在同一笔记目录，原始备份保存在库内 Originals。保存时会创建并验证目录。</small></p>
+<p><small>库路径支持绝对路径或 ~/；子目录相对于笔记库。中文译文与原文放在同一笔记目录，不额外生成 Originals 备份，抓取报告保存在项目运行数据目录。保存时会创建并验证目录。</small></p>
 <p>保存后立即生效，只影响之后归档的内容。已有文件留在原处，待翻译任务仍写回各自原文目录；保留书签去重记录。</p>
 <button type="submit">保存输出目录</button><p role="alert" aria-live="polite"></p></form></section>`:''}
 ${translationUI(info,csrf)}

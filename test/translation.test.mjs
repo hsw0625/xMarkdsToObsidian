@@ -16,7 +16,7 @@ import { setupServer } from '../src/setup-server.mjs';
 const provider={id:'one',name:'Test',type:'openai',baseURL:'https://example.com/v1',model:'test',apiKey:'secret-key',maxTokens:8192,tokenParameter:'max_tokens'};
 const form=extra=>new URLSearchParams({name:'Test',type:'openai',baseURL:'https://example.com/v1',model:'test',apiKey:'secret-key',...extra});
 const response=json=>new Response(JSON.stringify(json),{status:200,headers:{'Content-Type':'application/json'}});
-const fakeTranslation=async(_provider,segments)=>segments.map(s=>({id:s.id,text:'测试译文 '+(s.text.match(/XMK_[a-f0-9]+_\d+_END/g)||[]).join(' ')}));
+const fakeTranslation=async(_provider,segments)=>Object.assign(segments.map(s=>({id:s.id,text:'测试译文 '+(s.text.match(/XMK_[a-f0-9]+_\d+_END/g)||[]).join(' ')})),{summary:'文章的主要观点摘要。'});
 
 test('provider configuration validates destinations, retains keys only for unchanged endpoints, never exposes keys',()=>{
   const p=providerFromForm(form());
@@ -80,7 +80,7 @@ async function queueHarness(t){
   const original='---\ntags: [X收藏]\nsource: https://x.com/example/status/123\ncreated: 2026-11-05\naliases: [Original title]\ntweet_id: "123"\noriginal_language: und\ntranslation_status: pending\n---\n\n# Original title\n\nA test paragraph.\n\n![image](../../attachments/x/123/image.png)\n';
   const path=join(vault,notes,'123.md');await writeFile(path,original);
   let clock=100000;
-  const options={stateDir,vault,notes,getConfig:()=>config,now:()=>clock,translate:(md,p,opts)=>translateMarkdown(md,p,{...opts,request:fakeTranslation})};
+  const options={stateDir,vault,notes,getConfig:()=>config,summarize:async()=> '中文摘要。',now:()=>clock,translate:(md,p,opts)=>translateMarkdown(md,p,{...opts,request:fakeTranslation})};
   return {dir,vault,notes,stateDir,path,original,config,options,tick:()=>clock+=60001};
 }
 
@@ -112,8 +112,8 @@ test('backfill reads archive metadata, skips Chinese and duplicates, and preserv
   const h=await queueHarness(t);
   await writeFile(join(h.vault,h.notes,'中文标题.md'),h.original.replace('original_language: und','original_language: zh').replace('tweet_id: "123"','tweet_id: "124"'));
   await writeFile(join(h.vault,h.notes,'123.zh-CN.md'),'My personal file');
-  const q=await createTranslationQueue(h.options);assert.equal(await q.backfill(),1);assert.equal(await q.backfill(),0);
-  await q.run();assert.equal(q.summary().completed,1);assert.equal(await readFile(join(h.vault,h.notes,'123.zh-CN.md'),'utf8'),'My personal file');
+  const q=await createTranslationQueue(h.options);assert.equal(await q.backfill(),2);assert.equal(await q.backfill(),0);
+  await q.run();assert.equal(q.summary().completed,2);assert.equal(await readFile(join(h.vault,h.notes,'123.zh-CN.md'),'utf8'),'My personal file');
   await assert.rejects(q.enqueue(join(h.dir,'123.md')),/INVALID_PATH/);
 });
 
@@ -167,7 +167,9 @@ test('open page renews stale CSRF after server restart, preserves inputs and exe
 });
 
 test('running service: configure local provider, test connection, enable and backfill; real HTTP pipeline publishes only translation',async t=>{
-  const h=await queueHarness(t);let requests=0;
+  const h=await queueHarness(t);let requests=0, releaseBackup;
+  const backupGate=new Promise(resolve=>{releaseBackup=resolve;});
+  t.after(()=>releaseBackup());
   const api=createServer(async(req,res)=>{
     assert.equal(req.url,'/v1/chat/completions');
     const chunks=[];for await(const chunk of req)chunks.push(chunk);
@@ -175,8 +177,9 @@ test('running service: configure local provider, test connection, enable and bac
     const input=JSON.parse(body.messages[1].content);
     requests++;
     if(body.model==='fail-test'){res.statusCode=429;res.end('rate limited');return;}
+    if(body.model==='backup-test')await backupGate;
     const segments=await fakeTranslation(provider,input.segments);
-    res.setHeader('Content-Type','application/json');res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify({segments})}}]}));
+    res.setHeader('Content-Type','application/json');res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify({segments,summary:segments.summary})}}]}));
   });
   await new Promise(r=>api.listen(0,'127.0.0.1',r));t.after(()=>new Promise(r=>api.close(r)));
   const probe=createServer();await new Promise(r=>probe.listen(0,'127.0.0.1',r));const port=probe.address().port;await new Promise(r=>probe.close(r));
@@ -199,8 +202,26 @@ test('running service: configure local provider, test connection, enable and bac
   status=await(await fetch(base+'/status')).json();
   assert.deepEqual(status.translation.providers.map(p=>p.model),['fail-test','backup-test']);
   assert.match(await(await fetch(base)).text(),/尝试顺序：Local test · fail-test → Backup · backup-test/);
+  assert.equal((await post('move',{id,direction:'down'})).status,303);
+  status=await(await fetch(base+'/status')).json();
+  assert.deepEqual(status.translation.providers.map(p=>p.model),['backup-test','fail-test']);
+  const persisted=await readJSON(join(h.stateDir,'llm.json'));
+  assert.equal(persisted.activeProvider,status.translation.providers[0].id);
+  assert.deepEqual(persisted.providers.map(p=>p.model),['backup-test','fail-test']);
+  assert.equal((await post('move',{id,direction:'up'})).status,303);
+
   assert.equal((await post('backfill',{})).status,303);
   assert.equal((await post('settings',{enabled:'on',activeProvider:id})).status,303);
+  await wait(async()=>requests===3);
+  try {
+    assert.equal((await(await fetch(base+'/status')).json()).running,true);
+    assert.equal((await post('move',{id,direction:'down'})).status,303);
+    const busyState=await(await fetch(base+'/status')).json();
+    assert.equal(busyState.running,true);
+    assert.equal(busyState.translation.providers[0].model,'backup-test');
+    const saved=await readJSON(join(h.stateDir,'llm.json'));
+    assert.equal(saved.activeProvider,busyState.translation.providers[0].id);
+  } finally { releaseBackup(); }
   status=await wait(async()=>{const s=await(await fetch(base+'/status')).json();return s.translation.completed===1?s:null;});
   assert.equal(status.translation.pending,0);assert.equal(status.configured,false);
   assert.equal(await readFile(h.path,'utf8'),h.original);
@@ -288,4 +309,21 @@ test('checkpoint persistence failure does not call another provider',async t=>{
   }});
   await q.enqueue(h.path);await q.run();
   assert.deepEqual(calls,['one']);assert.deepEqual(q.summary().errors,['TRANSLATION_CHECKPOINT_FAILED']);
+});
+
+test('Chinese notes gain a summary without translation or changing the article body',async t=>{
+  const h=await queueHarness(t);
+  const original=h.original.replace('original_language: und','original_language: zh');await writeFile(h.path,original);
+  const q=await createTranslationQueue({...h.options,translate:async()=>{throw new Error('Must not translate Chinese');}});
+  await q.enqueue(h.path);await q.run();
+  const note=await readFile(h.path,'utf8');assert.match(note,/> \[!summary\] 摘要/);assert.match(note,/中文摘要/);
+  assert.ok(note.includes('A test paragraph.'));assert.equal(parseNote(note).metadata.summary_status,'completed');
+  await q.run();assert.equal(await readFile(h.path,'utf8'),note);
+});
+
+test('translation requests summaries alongside segments and rejects missing summaries',async()=>{
+  let calls=0;
+  const result=await translateMarkdown('# Title\n\nA short article.',provider,{withSummary:true,request:async(p,s,opts)=>{assert.equal(opts.withSummary,true);calls++;return fakeTranslation(p,s);}});
+  assert.equal(calls,1);assert.match(result,/^# 测试译文/);assert.match(result,/> \[!summary\] 摘要/);
+  await assert.rejects(translateMarkdown('Article.',provider,{withSummary:true,request:async()=>[{id:0,text:'正文'}]}),/INVALID_SUMMARY/);
 });

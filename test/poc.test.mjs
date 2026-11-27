@@ -103,3 +103,17 @@ test('multi-fragment X Articles keep all prose, interleaved code/media and final
   assert.doesNotMatch(item.markdown,/Copy code|Views|noise|Unrelated reply/);
   assert.throws(()=>extract('<article><a href="/example/status/123">Date</a><h1 data-article-part="title">Title</h1><div data-article-body-html>First</div><div data-article-body-html>Last</div></article>','https://x.com/example/status/123'),/X_BODY_CONTAINER_MISSING/);
 });
+
+test('archive keeps only reading notes in vault and puts private reports outside it',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'xmarks-reports-'));
+  try{
+    const vault=join(dir,'vault'),reportDir=join(dir,'runtime','reports');
+    const item=extract(await fixture('article'),'https://x.com/example/status/123');
+    const result=await archive(item,{vault,reportDir,fetchImage:async()=>({bytes:image,mime:'image/png'})});
+    const {reportPathFor}=await import('../src/archive.mjs');
+    const report=JSON.parse(await readFile(reportPathFor(vault,'Inbox/X',item.id,reportDir),'utf8'));
+    assert.equal(report.notePath,result.notePath);assert.equal(report.originalPath,undefined);
+    await assert.rejects(access(join(vault,'Originals')),/ENOENT/);
+    assert.notEqual(reportPathFor(vault,'Inbox/X',item.id,reportDir),reportPathFor(vault,'Other',item.id,reportDir));
+  }finally{await rm(dir,{recursive:true,force:true});}
+});

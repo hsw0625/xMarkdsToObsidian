@@ -1,4 +1,4 @@
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir, writeFile, rename, rm } from 'node:fs/promises';
 import { resolve, join, basename, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import YAML from 'yaml';
@@ -6,7 +6,7 @@ import { atomicJSON, readJSON } from './state.mjs';
 import { findNote, noteId, originalLinks, publishNamedNote } from './note-files.mjs';
 import { translateMarkdown } from './translate-markdown.mjs';
 import { safeError } from './sync.mjs';
-import { orderedProviders } from './llm.mjs';
+import { orderedProviders, summarizeMarkdown, withSummaryBlock } from './llm.mjs';
 
 export function parseNote(text) {
   const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
@@ -15,7 +15,7 @@ export function parseNote(text) {
   if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) throw new Error('TRANSLATION_INVALID_NOTE');
   return { metadata, body: match[2] };
 }
-export async function createTranslationQueue({ stateDir, vault, notes, getConfig, translate = translateMarkdown, now = () => Date.now() }) {
+export async function createTranslationQueue({ stateDir, vault, notes, getConfig, translate = translateMarkdown, summarize = summarizeMarkdown, now = () => Date.now() }) {
   const statePath = join(stateDir, 'translation-state.json');
   const directory = resolve(vault, notes);
   if (!directory.startsWith(resolve(vault) + sep)) throw new Error('INVALID_DESTINATION');
@@ -31,9 +31,10 @@ export async function createTranslationQueue({ stateDir, vault, notes, getConfig
     const { metadata, body } = parsed, id=noteId(metadata);
     if(!id||!/^\d+$/.test(id)||metadata.translation_status==='completed') return false;
     if (Object.values(state.jobs).some(job=>job.id===id&&job.directory===directory)) return false;
-    if (metadata.original_language === 'zh' && !/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(body)) return false;
+    const summaryOnly = metadata.original_language === 'zh' && !/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(body);
+    if(summaryOnly && metadata.summary_status==='completed')return false;
     const key=createHash('sha256').update(JSON.stringify([directory,id])).digest('hex');
-    state.jobs[key] = { id, directory, originalPath:resolve(notePath), status: 'pending', snapshot, attempts: 0, nextAttemptAt: 0, cache: {}, createdAt: new Date(now()).toISOString() };
+    state.jobs[key] = { id, directory, originalPath:resolve(notePath), status: 'pending', summaryOnly, snapshot, attempts: 0, nextAttemptAt: 0, cache: {}, createdAt: new Date(now()).toISOString() };
     await save(); return true;
   };
   return {
@@ -53,12 +54,15 @@ export async function createTranslationQueue({ stateDir, vault, notes, getConfig
       if (!providers.length) return;
       for (const job of Object.values(state.jobs).filter(j=>j.status==='pending'&&j.nextAttemptAt<=now()).slice(0,2)) {
         try {
-          const existing=await findNote(job.directory,job.id,{translated:true});
+          const existing=job.summaryOnly ? null : await findNote(job.directory,job.id,{translated:true});
           if (existing) {
             job.notePath=existing.path;
           } else {
             const original=await findNote(job.directory,job.id);
             if(!original)throw new Error('ORIGINAL_NOTE_MISSING');
+            if(job.summaryOnly && original.metadata.summary_status==='completed') {
+              job.status='done';job.notePath=original.path;delete job.snapshot;await save();continue;
+            }
             job.originalPath=original.path;
             const links=originalLinks(original.path);
             const { metadata, body } = parseNote(job.snapshot);
@@ -68,12 +72,12 @@ export async function createTranslationQueue({ stateDir, vault, notes, getConfig
             for (const candidate of providers) {
               const identity = [candidate.id,candidate.type,candidate.baseURL,candidate.model,candidate.maxTokens,body];
               const legacyFingerprint = createHash('sha256').update(JSON.stringify(identity)).digest('hex');
-              const fingerprint = createHash('sha256').update(JSON.stringify([...identity,candidate.tokenParameter])).digest('hex');
+              const fingerprint = createHash('sha256').update(JSON.stringify([...identity,candidate.tokenParameter,'summary-v1'])).digest('hex');
               // Retain pre-fallback checkpoints, then isolate each provider's batches.
               job.providerCaches[fingerprint] ??= job.fingerprint === legacyFingerprint ? (job.cache || {}) : {};
               const cache = job.providerCaches[fingerprint];
               try {
-                translated = await translate(body,candidate,{ cache, onBatch: async updated=>{
+                translated = job.summaryOnly ? withSummaryBlock(body,await summarize(body,candidate)) : await translate(body,candidate,{ withSummary:true, cache, onBatch: async updated=>{
                   job.providerCaches[fingerprint] = updated;
                   try { await save(); } catch (cause) { throw new Error('TRANSLATION_CHECKPOINT_FAILED', { cause }); }
                 } });
@@ -87,13 +91,21 @@ export async function createTranslationQueue({ stateDir, vault, notes, getConfig
               }
             }
             if (!provider) throw new Error(providers.length === 1 ? job.providerErrors[0].error : 'LLM_ALL_PROVIDERS_FAILED');
+            if(job.summaryOnly) {
+              if(await readFile(original.path,'utf8')!==job.snapshot)throw new Error('ORIGINAL_NOTE_CHANGED');
+              const meta={...metadata,summary_status:'completed',summary_provider:provider.name,summary_model:provider.model};
+              const tmp=original.path+'.summary.tmp';
+              try {await writeFile(tmp,`---\n${YAML.stringify(meta)}---\n${translated}`);await rename(tmp,original.path);}finally{await rm(tmp,{force:true});}
+              job.notePath=original.path;
+            } else {
             const title = translated.match(/^\s*# (.+)/)?.[1];
             const meta = { ...metadata, aliases: [...new Set([...(Array.isArray(metadata.aliases)?metadata.aliases:[]), ...(title?[title]:[])])],
-              language: 'zh-CN', translation_status: 'completed', translated_at: new Date(now()).toISOString(),
+              summary_status:'completed', language: 'zh-CN', translation_status: 'completed', translated_at: new Date(now()).toISOString(),
               translation_provider: provider.name, translation_model: provider.model, original_note: links.wiki };
             const content = `---\n${YAML.stringify(meta)}---\n\n> 中文译文 · [查看原文](${links.markdown}) · AI 翻译，请结合原文核对。\n\n${translated.trim()}\n\n> [!quote]- 展开原文对照\n> !${links.wiki}\n`;
             const published=await publishNamedNote(job.directory,title||metadata.aliases?.[0]||job.id,job.id,content,{translated:true});
             job.notePath=published.notePath;
+            }
           }
           job.status = 'done'; job.completedAt = new Date(now()).toISOString(); job.lastError = null; delete job.cache; delete job.fingerprint; delete job.providerCaches; delete job.snapshot;
         } catch(error) {

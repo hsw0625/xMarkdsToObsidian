@@ -18,7 +18,6 @@ export function outputFromForm(form,current) {
     if(!target.startsWith(vault+sep)) throw new Error('OUTPUT_OUTSIDE_VAULT');
     result[field]=relative(vault,target);
   }
-  if(result.notes==='Originals') throw new Error('OUTPUT_RESERVED_DIRECTORY');
   return result;
 }
 
@@ -26,7 +25,7 @@ export async function validateOutput(config) {
   try {
     await mkdir(config.vault,{recursive:true});
     const root=await realpath(config.vault);
-    for(const name of [config.notes,config.attachments,'Originals']) {
+    for(const name of [config.notes,config.attachments]) {
       const target=join(config.vault,name);
       // Check each existing ancestor before creating deeper directories.
       let cursor=config.vault;

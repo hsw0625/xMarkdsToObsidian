@@ -23,7 +23,7 @@ async function fixture(t){
 test('output paths require vault-relative children and reject reserved or escaping destinations before committing',async t=>{
   const h=await fixture(t),form=extra=>new URLSearchParams({vault:h.next.vault,notes:h.next.notes,attachments:h.next.attachments,...extra});
   assert.deepEqual(outputFromForm(form(),h.old),h.next);
-  for(const fields of [{vault:'relative/vault'},{notes:'../escape'},{notes:'/outside'},{attachments:'.'},{notes:'Originals'}]) assert.throws(()=>outputFromForm(form(fields),h.old),/OUTPUT_/);
+  for(const fields of [{vault:'relative/vault'},{notes:'../escape'},{notes:'/outside'},{attachments:'.'}]) assert.throws(()=>outputFromForm(form(fields),h.old),/OUTPUT_/);
   const outside=join(h.dir,'outside');await mkdir(outside);await mkdir(h.next.vault);await symlink(outside,join(h.next.vault,'收藏'));
   await assert.rejects(saveOutputChange(h.stateDir,h.next),/OUTPUT_OUTSIDE_VAULT/);
   assert.deepEqual(await readJSON(join(h.stateDir,'config.json')),h.old);

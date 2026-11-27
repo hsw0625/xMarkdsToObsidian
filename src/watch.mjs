@@ -5,7 +5,7 @@ import { parseRequest, createSource } from './x-source.mjs';
 import { synchronize, summarize, safeError } from './sync.mjs';
 import { createWorker } from './worker.mjs';
 import { setupServer } from './setup-server.mjs';
-import { emptyLLM, publicLLM, providerFromForm, requestTranslation } from './llm.mjs';
+import { emptyLLM, publicLLM, providerFromForm, requestTranslation, moveProvider } from './llm.mjs';
 import { createTranslationQueue } from './translation-queue.mjs';
 import { outputFromForm, destinationFor, saveOutputChange, recoverOutputChange } from './output-config.mjs';
 
@@ -73,7 +73,7 @@ try {
         throw error;
       } finally { configuring=false; }
     }, configureTranslation:async(action,form)=>{
-      if(running) throw new Error('SYNC_BUSY');
+      if(running&&action!=='move') throw new Error('SYNC_BUSY');
       if(outputBlocked) throw new Error('OUTPUT_CHANGE_RECOVERY_REQUIRED');
       configuring=true;
       try {
@@ -85,6 +85,8 @@ try {
         if(existing) candidate.providers=candidate.providers.map(p=>p.id===provider.id?provider:p);
         else candidate.providers.push(provider);
         if(!candidate.activeProvider) candidate.activeProvider=provider.id;
+      } else if(action==='move') {
+        moveProvider(candidate,id,form.get('direction'));
       } else if(action==='settings') {
         candidate.activeProvider=form.get('activeProvider')||'';
         candidate.enabled=form.get('enabled')==='on';
@@ -103,7 +105,9 @@ try {
         await translations.retry();nextRun=0;return;
       } else throw new Error('LLM_INVALID_ACTION');
       await atomicJSON(llmPath,candidate);llm=candidate;
-      await translations.retry();nextRun=0;
+      // Ordering only swaps the config snapshot. Never mutate the queue while
+      // a running translation is checkpointing; it keeps its original order.
+      if(action!=='move') { await translations.retry();nextRun=0; }
       } finally { configuring=false; }
     }, configure:async text=>{
       if(running) throw new Error('SYNC_BUSY: try again when the current scan finishes');
