@@ -5,7 +5,19 @@ export function translationUI(info,csrf) {
   const ordered=orderedProviders(config);
   const displayOrder=ordered.length?ordered:config.providers;
   const hidden=`<input type="hidden" name="csrf" value="${csrf}">`;
-  const form=(action,body)=>`<form method="post" action="/llm/${action}" autocomplete="off">${hidden}${body}<p role="alert" aria-live="polite"></p></form>`;
+  const form=(action,body,{confirm}={})=>`<form method="post" action="/llm/${action}" autocomplete="off"${confirm?` data-confirm="${esc(confirm)}"`:''}>${hidden}${body}<p role="alert" aria-live="polite"></p></form>`;
+  const providerId=p=>`<input type="hidden" name="id" value="${esc(p.id)}">`;
+  const modelRow=(p,i)=>{
+    const label=`${p.name} · ${p.model}`;
+    const moves=['up','down'].map(direction=>{
+      const disabled=direction==='up'?i===0:i===displayOrder.length-1;
+      return form('move',`${providerId(p)}<input type="hidden" name="direction" value="${direction}"><button ${disabled?'disabled':''}>${direction==='up'?'上移':'下移'}</button>`);
+    }).join('');
+    const remove=form('delete',`${providerId(p)}<button class="danger" aria-label="${esc(`删除模型 ${label}`)}">删除模型</button>`,{
+      confirm:`删除「${label}」的本地配置和密钥？${displayOrder.length===1?'这是最后一个模型，删除后将暂停自动摘要与翻译。':''}${info.running?'正在处理的一轮会继续使用原配置。':''}`,
+    });
+    return `<div><strong>${i+1}. ${esc(label)}</strong><div class="actions">${moves}${remove}</div></div>`;
+  };
   const select=(name,values,current)=>`<select name="${name}">${values.map(([value,label])=>`<option value="${value}" ${value===current?'selected':''}>${label}</option>`).join('')}</select>`;
   const fields=(p={})=>`<input type="hidden" name="id" value="${esc(p.id)}"><div class="fields">
     <label>配置名称<input name="name" required maxlength="100" value="${esc(p.name)}" placeholder="例如：日常翻译"></label>
@@ -24,9 +36,9 @@ export function translationUI(info,csrf) {
   <p>尝试顺序：${orderedProviders(config).map(p=>esc(p.name)+' · '+esc(p.model)).join(' → ') || '请选择首选服务'}</p>
   <div class="actions">${form('backfill','<button>翻译当前目录已有笔记</button><small>补充非中文笔记翻译及中文笔记摘要，不抓取历史书签，不覆盖已有译文。</small>')}${form('retry','<button>立即重试待翻译任务</button>')}</div>
   <p>调整调用顺序（立即保存）：排在第一位的模型为首选，其余模型依次作为备用。后台运行时也可保存；已开始的翻译批次保持原顺序。</p>
-  ${displayOrder.map((p,i)=>`<div><strong>${i+1}. ${esc(p.name)} · ${esc(p.model)}</strong><div class="actions">${['up','down'].map(direction=>form('move',`<input type="hidden" name="id" value="${esc(p.id)}"><input type="hidden" name="direction" value="${direction}"><button ${((direction==='up'&&i===0)||(direction==='down'&&i===displayOrder.length-1))?'disabled':''}>${direction==='up'?'上移':'下移'}</button>`)).join('')}</div></div>`).join('')}
+  ${displayOrder.map(modelRow).join('')}
   <details><summary>添加翻译服务</summary>${form('provider',fields())}</details>
   <p><small>Base URL 包含版本路径，不填具体操作：OpenAI 兼容一般为 /v1；Claude 为 https://api.anthropic.com/v1；Gemini 为 https://generativelanguage.googleapis.com/v1beta。本机服务可使用 http://127.0.0.1:端口/v1 并留空密钥。模型需支持文本对话和 JSON 输出。</small></p>
-  ${config.providers.map(p=>`<details><summary>${esc(p.name)} · ${esc(p.model)} · ${p.hasKey?'密钥已保存':'本机免密'}</summary>${form('provider',fields(p))}<div class="actions">${form('test',`<input type="hidden" name="id" value="${esc(p.id)}"><button>测试连接（一次短请求）</button>`)}${form('delete',`<input type="hidden" name="id" value="${esc(p.id)}"><button class="secondary">删除此配置</button>`)}</div></details>`).join('')}
+  ${config.providers.map(p=>`<details><summary>${esc(p.name)} · ${esc(p.model)} · ${p.hasKey?'密钥已保存':'本机免密'}</summary>${form('provider',fields(p))}<div class="actions">${form('test',`${providerId(p)}<button>测试连接（一次短请求）</button>`)}</div></details>`).join('')}
   <small>先尝试首选服务，再按保存的顺序尝试其余配置；成功即停止，全部失败后保留原文并稍后重试。各模型的分段缓存独立保存，译文不混用。连接测试仅测试对应配置。密钥仅存本机 .local/llm.json，权限 0600；不会显示在页面、状态或日志中。</small></section>`;
 }

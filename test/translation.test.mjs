@@ -144,6 +144,13 @@ test('open page renews stale CSRF after server restart, preserves inputs and exe
   const paths=[];
   dom.window.fetch=(url,opts={})=>{paths.push(new URL(url,base).pathname);return fetch(new URL(url,base),{...opts,...(opts.body?{body:new URLSearchParams(opts.body.toString())}:{}),headers:{...opts.headers,Origin:base}});};
   dom.window.eval(dom.window.document.querySelector('script').textContent);
+  const remove=dom.window.document.querySelector('form[action="/llm/delete"]');
+  assert.equal(remove.elements.namedItem('id').value,provider.id);
+  let confirmation;
+  dom.window.confirm=message=>{confirmation=message;return false;};
+  remove.dispatchEvent(new dom.window.Event('submit',{bubbles:true,cancelable:true}));
+  assert.match(confirmation,/Test · test/);
+  assert.deepEqual(paths,[]);
   const pendingKey=dom.window.document.querySelector('input[type=password]');pendingKey.value='unsaved-local-input';
   const oldToken=dom.window.document.querySelector('[name=csrf]').value;
   await new Promise(r=>server.close(r));server=setupServer(options);await new Promise(r=>server.listen(port,'127.0.0.1',r));
@@ -192,6 +199,20 @@ test('running service: configure local provider, test connection, enable and bac
   await wait(async()=> (await fetch(base+'/status')).ok);
   const html=await(await fetch(base)).text(),csrf=html.match(/name="csrf" value="([^"]+)"/)[1];
   const post=async(action,fields)=>fetch(base+'/llm/'+action,{method:'POST',headers:{Origin:base,'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf,...fields}),redirect:'manual'});
+  const saveTelegram=(fields,token=csrf)=>fetch(base+'/telegram',{
+    method:'POST',headers:{Origin:base,'Content-Type':'application/x-www-form-urlencoded'},
+    body:new URLSearchParams({csrf:token,...fields}),redirect:'manual',
+  });
+  const telegramPath=join(h.stateDir,'telegram.json');
+  const botToken='12345:mock_token_for_test';
+  assert.equal((await saveTelegram({enabled:'on',chatId:'-1001234567'})).status,400);
+  assert.equal((await saveTelegram({enabled:'on',chatId:'-1001234567',token:botToken},'wrong')).status,403);
+  assert.equal((await saveTelegram({enabled:'on',chatId:'-1001234567',token:botToken})).status,303);
+  assert.equal((await stat(telegramPath)).mode&0o777,0o600);
+  assert.doesNotMatch(await(await fetch(base)).text(),/mock_token_for_test/);
+  assert.doesNotMatch(await(await fetch(base+'/status')).text(),/mock_token_for_test/);
+  assert.equal((await saveTelegram({chatId:'-1001234567'})).status,303);
+  assert.deepEqual(await readJSON(telegramPath),{enabled:false,chatId:'-1001234567',token:botToken});
   assert.equal((await post('provider',{name:'Local test',type:'openai',baseURL:`http://127.0.0.1:${api.address().port}/v1`,model:'fake-test',apiKey:''})).status,303);
   let status=await(await fetch(base+'/status')).json();const id=status.translation.providers[0].id;
   assert.equal(requests,0);assert.equal(status.translation.enabled,false);
@@ -221,6 +242,11 @@ test('running service: configure local provider, test connection, enable and bac
     assert.equal(busyState.translation.providers[0].model,'backup-test');
     const saved=await readJSON(join(h.stateDir,'llm.json'));
     assert.equal(saved.activeProvider,busyState.translation.providers[0].id);
+    assert.equal((await post('delete',{id:saved.activeProvider})).status,303);
+    const afterDelete=(await(await fetch(base+'/status')).json()).translation;
+    assert.equal(afterDelete.enabled,true);
+    assert.equal(afterDelete.activeProvider,id);
+    assert.deepEqual(afterDelete.providers.map(p=>p.id),[id]);
   } finally { releaseBackup(); }
   status=await wait(async()=>{const s=await(await fetch(base+'/status')).json();return s.translation.completed===1?s:null;});
   assert.equal(status.translation.pending,0);assert.equal(status.configured,false);
@@ -229,6 +255,11 @@ test('running service: configure local provider, test connection, enable and bac
   assert.equal(metadata.translation_status,'completed');assert.equal(metadata.translation_model,'backup-test');
   assert.equal(requests,3); // Single connection test, failed primary, successful backup.
 
+  assert.equal((await post('delete',{id})).status,303);
+  const afterLastDelete=await readJSON(join(h.stateDir,'llm.json'));
+  assert.equal(afterLastDelete.enabled,false);
+  assert.equal(afterLastDelete.activeProvider,'');
+  assert.deepEqual(afterLastDelete.providers,[]);
   assert.equal((await stat(join(h.stateDir,'llm.json'))).mode&0o777,0o600);
   assert.doesNotMatch(log,/secret-key/);
 });

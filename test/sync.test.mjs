@@ -9,6 +9,7 @@ import { parseRequest, parsePage, createSource } from '../src/x-source.mjs';
 import { archive } from '../src/archive.mjs';
 import { extract } from '../src/extract.mjs';
 import { setupServer } from '../src/setup-server.mjs';
+import { createTelegramNotifier } from '../src/telegram.mjs';
 
 const item=id=>({id:String(id),url:`https://x.com/example/status/${id}`});
 const page=(ids,cursor=null)=>({items:ids.map(item),cursor});
@@ -18,6 +19,47 @@ async function harness(t) {
   const options={statePath:join(dir,'state.json'),scope:'account',destination:'test-vault',pause:async()=>{},processItem:async job=>{processed.push(job.id);return{status:'saved',notePath:`${job.id}.md`};}};
   return {dir,processed,options,run:extra=>synchronize({...options,...extra}),state:()=>readJSON(options.statePath,null)};
 }
+
+test('Telegram reports bookmark and content failures, retries delivery and limits duplicate alerts',async t=>{
+  const h=await harness(t);
+  await h.run({fetchPage:async()=>page([1])});
+  await h.run({fetchPage:async()=>page([2,1]),maxJobs:0});
+  const messages=[];
+  let now=0;
+  const notifier=createTelegramNotifier({
+    now:()=>now,
+    send:async (_config,message)=>{
+      messages.push(message);
+      if(messages.length===1)throw new Error('TELEGRAM_NETWORK_ERROR');
+    },
+  });
+  const failures=[];
+  const status=await h.run({
+    fetchPage:async()=>{throw new Error('X_API_ERROR: private response');},
+    processItem:async()=>{throw new Error('MEDIA_INCOMPLETE: private media URL');},
+    onFailure:event=>{failures.push(event);notifier.record(event);},
+  });
+  assert.equal(status.lastError,'X_API_ERROR');
+  assert.equal(status.retrying,1);
+  await notifier.flush({enabled:false});
+  assert.equal(messages.length,0);
+  await notifier.flush({enabled:true});
+  assert.equal(notifier.lastError,'TELEGRAM_NETWORK_ERROR');
+  assert.equal(notifier.hasPending,true);
+  await notifier.flush({enabled:true});
+  assert.equal(notifier.lastError,null);
+  assert.equal(notifier.hasPending,false);
+  assert.match(messages[1],/书签列表读取失败：X_API_ERROR/);
+  assert.match(messages[1],/内容读取或转存失败：MEDIA_INCOMPLETE\nhttps:\/\/x\.com\/i\/status\/2/);
+  assert.doesNotMatch(messages[1],/private/);
+  failures.forEach(notifier.record);
+  await notifier.flush({enabled:true});
+  assert.equal(messages.length,2);
+  now+=3600000;
+  failures.forEach(notifier.record);
+  await notifier.flush({enabled:true});
+  assert.equal(messages.length,3);
+});
 
 test('first scan baselines all pages without downloading; only new IDs are processed even for old tweets',async t=>{
   const h=await harness(t);

@@ -7,7 +7,7 @@ export function safeError(error) {
   return String(error?.message || '').match(/^[A-Z][A-Z_0-9]+/)?.[0] || 'OPERATION_FAILED';
 }
 
-export async function synchronize({ statePath, scope, destination, fetchPage, processItem, maxPages = 5, maxJobs = 10, now = () => Date.now(), pause = ms => new Promise(r => setTimeout(r, ms)) }) {
+export async function synchronize({ statePath, scope, destination, fetchPage, processItem, onFailure = () => {}, maxPages = 5, maxJobs = 10, now = () => Date.now(), pause = ms => new Promise(r => setTimeout(r, ms)) }) {
   let state = await readJSON(statePath, null);
   if (!state) { state = initialState(scope, destination); await atomicJSON(statePath, state); }
   if (state.version !== 1 || !['baseline','watching'].includes(state.phase) || !Array.isArray(state.seen) || !Array.isArray(state.scan) || !Array.isArray(state.cursors) || !state.jobs || typeof state.jobs !== 'object') throw new Error('STATE_INVALID: refusing to reset');
@@ -55,6 +55,7 @@ export async function synchronize({ statePath, scope, destination, fetchPage, pr
     }
   } catch (error) {
     state.lastError = safeError(error); await save();
+    onFailure({ stage: 'bookmarks', code: state.lastError });
   }
   // Baseline never downloads historical bodies or media. Pending work is retried independently of discovery.
   if (state.phase === 'watching' && !baselineFinished) {
@@ -70,6 +71,7 @@ export async function synchronize({ statePath, scope, destination, fetchPage, pr
         job.nextAttemptAt = now() + Math.min(3600000, 60000 * 2 ** Math.min(job.attempts - 1, 6));
       }
       await save();
+      if (job.lastError) onFailure({ stage: 'content', id: job.id, code: job.lastError });
     }
   }
   return summarize(state);

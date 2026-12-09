@@ -8,6 +8,7 @@ import { setupServer } from './setup-server.mjs';
 import { emptyLLM, publicLLM, providerFromForm, requestTranslation, moveProvider } from './llm.mjs';
 import { createTranslationQueue } from './translation-queue.mjs';
 import { outputFromForm, destinationFor, saveOutputChange, recoverOutputChange } from './output-config.mjs';
+import { createTelegramNotifier, emptyTelegram, sendTelegramMessage, telegramFromForm } from './telegram.mjs';
 
 const { values } = parseArgs({ options: { once:{type:'boolean'}, 'state-dir':{type:'string',default:'.local'}, port:{type:'string',default:'8765'} } });
 const dir=resolve(values['state-dir']);
@@ -30,6 +31,9 @@ try {
   const llmPath=join(dir,'llm.json');
   let llm=await readJSON(llmPath,emptyLLM());
   if(llm.version!==1||!Array.isArray(llm.providers)) throw new Error('LLM_CONFIG_INVALID');
+  const telegramPath = join(dir, 'telegram.json');
+  let telegram = await readJSON(telegramPath, emptyTelegram());
+  let notifier = createTelegramNotifier();
   let translations=await createTranslationQueue({stateDir:dir,...config,getConfig:()=>llm});
   let archiveItem=createWorker(config);
   const processItem=async job=>{const result=await archiveItem(job);await translations.enqueue(result.notePath);return result;};
@@ -37,7 +41,14 @@ try {
     if(running||configuring||outputBlocked||stopped||(!request&&!llm.enabled)) return;
     running=true;
     try {
-      if(request&&!discoveryPaused) summary=await synchronize({statePath,scope:request.scope,destination,fetchPage:createSource(request),processItem,maxPages:config.maxPages,maxJobs:config.maxJobs});
+      if(request&&!discoveryPaused) {
+        summary=await synchronize({
+          statePath, scope:request.scope, destination, fetchPage:createSource(request),
+          processItem, maxPages:config.maxPages, maxJobs:config.maxJobs,
+          onFailure: failure => { if(telegram.enabled) notifier.record(failure); },
+        });
+      }
+      await notifier.flush(telegram);
       await translations.run();
       errors=summary.lastError?errors+1:0;
     } catch(error) { summary={...summary,lastError:safeError(error)}; errors++; }
@@ -45,7 +56,7 @@ try {
     const needsSetup=/^(AUTH_EXPIRED|SESSION_CHANGED|DESTINATION_CHANGED|STATE_|X_SCHEMA_CHANGED|X_API_ERROR|X_HTTP_400|X_HTTP_404)/.test(summary.lastError||'');
     discoveryPaused=needsSetup;
     const delay=errors?Math.max(config.intervalSeconds,Math.min(3600,60*2**Math.min(errors,6))):(summary.scanInProgress?30:config.intervalSeconds);
-    nextRun=needsSetup&&!llm.enabled?Infinity:Date.now()+delay*1000;
+    nextRun=needsSetup&&!llm.enabled&&!notifier.hasPending?Infinity:Date.now()+delay*1000;
     console.log(JSON.stringify({time:new Date().toISOString(),...summary,nextCheckAt:Number.isFinite(nextRun)?new Date(nextRun).toISOString():null}));
   };
   if(values.once) {
@@ -54,7 +65,23 @@ try {
     await unlock(); unlock=null;
   } else {
     const port=Number(values.port);if(!Number.isInteger(port)||port<1024||port>65535) throw new Error('INVALID_PORT');
-    const server=setupServer({port,status:()=>({configured:!!request,running,intervalSeconds:config.intervalSeconds,destination:join(config.vault,config.notes),output:{vault:config.vault,notes:config.notes,attachments:config.attachments},sync:summary,translation:{...publicLLM(llm),...translations.summary()},nextCheckAt:Number.isFinite(nextRun)&&nextRun?new Date(nextRun).toISOString():null}), configureOutput:async form=>{
+    const server=setupServer({port,status:()=>({configured:!!request,running,intervalSeconds:config.intervalSeconds,destination:join(config.vault,config.notes),output:{vault:config.vault,notes:config.notes,attachments:config.attachments},sync:summary,translation:{...publicLLM(llm),...translations.summary()},telegram:{enabled:telegram.enabled,chatId:telegram.chatId,hasToken:!!telegram.token,lastError:notifier.lastError},nextCheckAt:Number.isFinite(nextRun)&&nextRun?new Date(nextRun).toISOString():null}), configureTelegram:async (action,form)=>{
+      if(action==='test') {
+        await sendTelegramMessage(telegram, 'X 书签同步测试通知\nTelegram 通知配置可用。');
+        return;
+      }
+      const candidate = telegramFromForm(form,telegram);
+      await atomicJSON(telegramPath,candidate);
+      const changed = candidate.enabled !== telegram.enabled || candidate.chatId !== telegram.chatId || candidate.token !== telegram.token;
+      telegram = candidate;
+      if(changed) {
+        notifier = createTelegramNotifier();
+        if(telegram.enabled && discoveryPaused && summary.lastError) {
+          notifier.record({stage:'bookmarks',code:summary.lastError});
+          nextRun = 0;
+        }
+      }
+    }, configureOutput:async form=>{
       if(running) throw new Error('SYNC_BUSY');
       if(outputBlocked) throw new Error('OUTPUT_CHANGE_RECOVERY_REQUIRED');
       configuring=true;
@@ -73,7 +100,8 @@ try {
         throw error;
       } finally { configuring=false; }
     }, configureTranslation:async(action,form)=>{
-      if(running&&action!=='move') throw new Error('SYNC_BUSY');
+      const updatesProviderListOnly = action === 'move' || action === 'delete';
+      if(running&&!updatesProviderListOnly) throw new Error('SYNC_BUSY');
       if(outputBlocked) throw new Error('OUTPUT_CHANGE_RECOVERY_REQUIRED');
       configuring=true;
       try {
@@ -94,7 +122,10 @@ try {
       } else if(action==='delete') {
         if(!existing) throw new Error('LLM_PROVIDER_NOT_FOUND');
         candidate.providers=candidate.providers.filter(p=>p.id!==id);
-        if(candidate.activeProvider===id){candidate.activeProvider='';candidate.enabled=false;}
+        if(candidate.activeProvider===id || candidate.providers.length===0) {
+          candidate.activeProvider=candidate.providers[0]?.id || '';
+        }
+        if(candidate.providers.length===0) candidate.enabled=false;
       } else if(action==='test') {
         if(!existing) throw new Error('LLM_PROVIDER_NOT_FOUND');
         running=true;
@@ -105,9 +136,9 @@ try {
         await translations.retry();nextRun=0;return;
       } else throw new Error('LLM_INVALID_ACTION');
       await atomicJSON(llmPath,candidate);llm=candidate;
-      // Ordering only swaps the config snapshot. Never mutate the queue while
-      // a running translation is checkpointing; it keeps its original order.
-      if(action!=='move') { await translations.retry();nextRun=0; }
+      // Reordering and removal swap the config snapshot without touching the
+      // queue while a running translation is checkpointing.
+      if(!updatesProviderListOnly) { await translations.retry();nextRun=0; }
       } finally { configuring=false; }
     }, configure:async text=>{
       if(running) throw new Error('SYNC_BUSY: try again when the current scan finishes');
