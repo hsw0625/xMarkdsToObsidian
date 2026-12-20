@@ -2,11 +2,13 @@ import { createServer } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { safeError } from './sync.mjs';
 import { translationUI } from './translation-ui.mjs';
+import { renderRunLogs } from './run-logs.mjs';
 
 const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-export function setupServer({ port, status, configure, configureTranslation, configureOutput, configureTelegram }) {
+export function setupServer({ port, status, configure, configureTranslation, configureOutput, configureTelegram, runLogs, restart }) {
   const csrf = randomBytes(32).toString('hex');
   const scriptNonce = randomBytes(24).toString('base64');
+  const instanceId = randomBytes(8).toString('hex');
   const host = `127.0.0.1:${port}`, origin = `http://${host}`;
   let configuring = false;
   const server = createServer(async (req,res) => {
@@ -25,12 +27,23 @@ export function setupServer({ port, status, configure, configureTranslation, con
       res.setHeader('Content-Type','application/json; charset=utf-8'); return res.end(JSON.stringify({csrf}));
     }
     if (req.method === 'GET' && req.url === '/status') {
-      res.setHeader('Content-Type','application/json; charset=utf-8'); return res.end(JSON.stringify(status()));
+      res.setHeader('Content-Type','application/json; charset=utf-8'); return res.end(JSON.stringify({...status(),instanceId}));
+    }
+    if (req.method === 'GET' && req.url === '/logs' && runLogs) {
+      try {
+        const page = renderRunLogs(await runLogs());
+        res.setHeader('Content-Type','text/html; charset=utf-8');
+        return res.end(page);
+      } catch {
+        res.writeHead(500, {'Content-Type':'text/plain; charset=utf-8'});
+        return res.end('运行日志暂时无法读取。');
+      }
     }
     const llmAction=req.url?.match(/^\/llm\/(provider|settings|delete|test|backfill|retry|move)$/)?.[1];
     const telegramAction = configureTelegram && ({'/telegram':'save','/telegram/test':'test'})[req.url];
     const outputAction=req.url==='/output'&&configureOutput;
-    if (req.method === 'POST' && (req.url === '/setup' || (llmAction && configureTranslation) || outputAction || telegramAction)) {
+    const restartAction = req.url === '/restart' && restart;
+    if (req.method === 'POST' && (req.url === '/setup' || (llmAction && configureTranslation) || outputAction || telegramAction || restartAction)) {
       if (req.headers.origin !== origin || !req.headers['content-type']?.startsWith('application/x-www-form-urlencoded')) { res.writeHead(403); return res.end('Origin rejected'); }
       if (configuring) { res.writeHead(409); return res.end('Configuration already in progress'); }
       configuring = true;
@@ -42,6 +55,11 @@ export function setupServer({ port, status, configure, configureTranslation, con
         if(supplied.length !== csrf.length || !timingSafeEqual(supplied,Buffer.from(csrf))) {
           res.writeHead(403,{'Content-Type':'text/plain; charset=utf-8','X-CSRF-Expired':'1'});
           return res.end('页面验证已过期（后台可能已重启）。输入已保留；请刷新页面后重试。');
+        }
+        if(restartAction) {
+          res.once('finish', restart);
+          res.writeHead(202,{'Content-Type':'text/plain; charset=utf-8'});
+          return res.end('已请求重启，后台会先完成当前任务。服务恢复后页面将自动刷新。');
         }
         if(outputAction) await configureOutput(form);
         else if(telegramAction) await configureTelegram(telegramAction,form);
@@ -79,7 +97,9 @@ export function setupServer({ port, status, configure, configureTranslation, con
     res.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>X 书签增量同步</title>
 <style>body{font:16px/1.7 system-ui;max-width:900px;margin:48px auto;padding:0 24px;color:#172b36;background:#f7faf9}h1{font-size:28px}section{background:white;padding:24px;margin:20px 0;border:1px solid #dce7e2;border-radius:12px}textarea{box-sizing:border-box;width:100%;height:160px;font:13px monospace;padding:12px}button{padding:12px 20px;background:#12664f;color:white;border:0;border-radius:6px;font-size:16px;cursor:pointer}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere}small{color:#50655c;display:block}a{color:#12664f}.fields{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:20px 0}.wide{grid-column:1/-1}input:not([type=checkbox]):not([type=hidden]),select{display:block;box-sizing:border-box;width:100%;padding:10px;border:1px solid #acbfb5;border-radius:5px;font:inherit}details{border-top:1px solid #dce7e2;padding:16px 0}summary{cursor:pointer;font-weight:600}.actions{display:flex;gap:16px;flex-wrap:wrap}.actions form{flex:1}.error,[role=alert]{color:#90421c}.danger{background:#a3322d}@media(max-width:600px){.fields{grid-template-columns:1fr}}</style>
 <h1>X 书签 → Obsidian</h1><p>首次只记录已有书签；之后每 ${escape(info.intervalSeconds)} 秒检查一次，仅保存新增条目。</p>
-<section><h2>监听状态</h2><p>${info.configured?'已配置登录态':'等待本机配置'} · ${info.running?'正在同步':'等待下一次检查'}</p><p>笔记目录：${escape(info.destination)}</p><pre>${escape(JSON.stringify(info.sync,null,2))}</pre><a href="/">刷新状态</a> · <a href="/status">查看状态 JSON</a></section>
+${runLogs?'<p><a href="/logs">查看运行日志</a></p>':''}
+<section><h2>监听状态</h2><p>${info.configured?'已配置登录态':'等待本机配置'} · ${info.running?'正在同步':'等待下一次检查'}</p><p>笔记目录：${escape(info.destination)}</p><pre>${escape(JSON.stringify(info.sync,null,2))}</pre><a href="/">刷新状态</a> · <a href="/status">查看状态 JSON</a>
+${restart?`<form method="post" action="/restart"><input type="hidden" name="csrf" value="${csrf}"><p><button type="submit">重启后台</button></p><p role="alert" aria-live="polite"></p></form>`:''}</section>
 ${info.output?`<section><h2>输出目录</h2><form method="post" action="/output" autocomplete="off"><input type="hidden" name="csrf" value="${csrf}"><div class="fields">
 <label class="wide">Obsidian 笔记库路径<input name="vault" required value="${escape(info.output.vault)}" placeholder="/Users/你的用户名/Documents/Obsidian"></label>
 <label>笔记子目录<input name="notes" required value="${escape(info.output.notes)}" placeholder="Inbox/X"></label>
@@ -115,6 +135,21 @@ document.querySelectorAll('form').forEach(form => form.addEventListener('submit'
       response = await submit();
     }
     if (!response.ok) { message.textContent = await response.text(); return; }
+    if (new URL(form.action).pathname === '/restart') {
+      message.textContent = await response.text();
+      for (let i = 0; i < 150; i++) {
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        try {
+          const check = await fetch('/status', { cache: 'no-store', signal: AbortSignal.timeout(3000) });
+          if (check.ok && (await check.json()).instanceId !== '${instanceId}') {
+            location.replace('/');
+            return;
+          }
+        } catch { /* The service is stopping or starting. */ }
+      }
+      message.textContent = '重启仍在等待，请稍后刷新状态。';
+      return;
+    }
     if(form.action.endsWith('/test')) { message.textContent = await response.text(); return; }
     form.querySelectorAll('textarea,input[type=password]').forEach(input=>{input.value='';});
     location.replace('/');

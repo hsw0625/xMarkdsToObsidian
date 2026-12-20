@@ -9,6 +9,8 @@ import { emptyLLM, publicLLM, providerFromForm, requestTranslation, moveProvider
 import { createTranslationQueue } from './translation-queue.mjs';
 import { outputFromForm, destinationFor, saveOutputChange, recoverOutputChange } from './output-config.mjs';
 import { createTelegramNotifier, emptyTelegram, sendTelegramMessage, telegramFromForm } from './telegram.mjs';
+import { readRecentSync } from './run-logs.mjs';
+import { isManagedService } from './service-identity.mjs';
 
 const { values } = parseArgs({ options: { once:{type:'boolean'}, 'state-dir':{type:'string',default:'.local'}, port:{type:'string',default:'8765'} } });
 const dir=resolve(values['state-dir']);
@@ -35,7 +37,8 @@ try {
   let telegram = await readJSON(telegramPath, emptyTelegram());
   let notifier = createTelegramNotifier();
   let translations=await createTranslationQueue({stateDir:dir,...config,getConfig:()=>llm});
-  let archiveItem=createWorker(config);
+  const workerOptions = { getRequest: () => request };
+  let archiveItem=createWorker(config,workerOptions);
   const processItem=async job=>{const result=await archiveItem(job);await translations.enqueue(result.notePath);return result;};
   const run=async () => {
     if(running||configuring||outputBlocked||stopped||(!request&&!llm.enabled)) return;
@@ -65,7 +68,21 @@ try {
     await unlock(); unlock=null;
   } else {
     const port=Number(values.port);if(!Number.isInteger(port)||port<1024||port>65535) throw new Error('INVALID_PORT');
-    const server=setupServer({port,status:()=>({configured:!!request,running,intervalSeconds:config.intervalSeconds,destination:join(config.vault,config.notes),output:{vault:config.vault,notes:config.notes,attachments:config.attachments},sync:summary,translation:{...publicLLM(llm),...translations.summary()},telegram:{enabled:telegram.enabled,chatId:telegram.chatId,hasToken:!!telegram.token,lastError:notifier.lastError},nextCheckAt:Number.isFinite(nextRun)&&nextRun?new Date(nextRun).toISOString():null}), configureTelegram:async (action,form)=>{
+    const managed = await isManagedService();
+    const restart = managed ? () => {
+      void shutdown(true).catch(error => {
+        console.error(safeError(error));
+        process.exitCode = 1;
+      });
+    } : undefined;
+    const runLogs = async () => {
+      const [sync, failures] = await Promise.all([
+        readRecentSync(dir).catch(() => null),
+        translations.recentFailures(),
+      ]);
+      return { sync: sync || [], syncUnavailable: sync === null, failures };
+    };
+    const server=setupServer({port,runLogs,restart,status:()=>({configured:!!request,running,intervalSeconds:config.intervalSeconds,destination:join(config.vault,config.notes),output:{vault:config.vault,notes:config.notes,attachments:config.attachments},sync:summary,translation:{...publicLLM(llm),...translations.summary()},telegram:{enabled:telegram.enabled,chatId:telegram.chatId,hasToken:!!telegram.token,lastError:notifier.lastError},nextCheckAt:Number.isFinite(nextRun)&&nextRun?new Date(nextRun).toISOString():null}), configureTelegram:async (action,form)=>{
       if(action==='test') {
         await sendTelegramMessage(telegram, 'X 书签同步测试通知\nTelegram 通知配置可用。');
         return;
@@ -90,7 +107,7 @@ try {
         await saveOutputChange(dir,candidate);
         config=candidate;destination=destinationFor(config);
         translations=await createTranslationQueue({stateDir:dir,...config,getConfig:()=>llm});
-        archiveItem=createWorker(config);
+        archiveItem=createWorker(config,workerOptions);
         summary=summarize(await readJSON(statePath,null));
         nextRun=0;
       } catch(error) {
@@ -160,7 +177,17 @@ try {
     console.log(`本机配置与状态：http://127.0.0.1:${port}`);
     console.log(`输出目录：${join(config.vault,config.notes)}；首次只建基线，不导入历史。`);
     const timer=setInterval(()=>{if(!running&&!stopped&&(request||llm.enabled)&&Date.now()>=nextRun) activePromise=run();},1000);
-    const shutdown=async()=>{if(stopped)return;stopped=true;clearInterval(timer);server.close();await activePromise;await unlock();unlock=null;};
+    const shutdown=async (restarting=false)=>{
+      if(stopped)return;
+      stopped=true;
+      clearInterval(timer);
+      server.close();
+      await activePromise;
+      await unlock();
+      unlock=null;
+      // The installed launchd job restarts after an unsuccessful exit.
+      if(restarting)process.exitCode=1;
+    };
     process.once('SIGINT',()=>void shutdown());process.once('SIGTERM',()=>void shutdown());
   }
 } catch(error) {

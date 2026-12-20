@@ -231,13 +231,20 @@ test('local setup rejects cross-origin posts, does not echo pasted credentials, 
   // Find an unused port first, then bind the actual host-validated setup server.
   const {createServer}=await import('node:net');const probe=createServer();await new Promise(r=>probe.listen(0,'127.0.0.1',r));
   const port=probe.address().port;await new Promise(r=>probe.close(r));
-  let saved=false;
-  const server=setupServer({port,status:()=>({configured:false,sync:{phase:'not-started'}}),configure:async()=>{saved=true;}});
+  let saved=false, restarts=0;
+  const server=setupServer({port,status:()=>({configured:false,sync:{phase:'not-started'}}),configure:async()=>{saved=true;},restart:()=>{restarts++;}});
   await new Promise(r=>server.listen(port,'127.0.0.1',r));t.after(()=>new Promise(r=>server.close(r)));
   const base=`http://127.0.0.1:${port}`;
   const formResponse=await fetch(base);
   assert.equal(formResponse.headers.get('referrer-policy'),'same-origin');
   const html=await formResponse.text(),csrf=html.match(/name="csrf" value="([^"]+)"/)[1];
+  const restart=(origin,token)=>fetch(base+'/restart',{method:'POST',headers:{Origin:origin,'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf:token})});
+  assert.equal((await restart('https://evil.example',csrf)).status,403);
+  assert.equal((await restart(base,'wrong-token')).status,403);
+  assert.equal((await fetch(base+'/restart')).status,404);
+  assert.equal(restarts,0);
+  assert.equal((await restart(base,csrf)).status,202);
+  assert.equal(restarts,1);
   const post=origin=>fetch(base+'/setup',{method:'POST',headers:{Origin:origin,'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({csrf,request:'sensitive-input'}),redirect:'manual'});
   assert.equal((await post('https://evil.example')).status,403);assert.equal(saved,false);
   assert.equal((await post('null')).status,403);assert.equal(saved,false);

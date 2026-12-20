@@ -3,7 +3,7 @@ import { requestTranslation, validateSummary, summarizeMarkdown, withSummaryBloc
 
 // Keep layout, code, images and link targets outside the model's control.
 // The archiver produces ATX headings, fenced code and inline Markdown links.
-export async function translateMarkdown(markdown, provider, { request = requestTranslation, onBatch = async () => {}, cache = {}, withSummary = false } = {}) {
+export async function translateMarkdown(markdown, provider, { request = requestTranslation, onBatch = async () => {}, onStage = () => {}, cache = {}, withSummary = false } = {}) {
   const nonce = randomBytes(6).toString('hex');
   const lines = markdown.split('\n'), segments = [], tasks = [];
   let fence = null;
@@ -36,6 +36,7 @@ export async function translateMarkdown(markdown, provider, { request = requestT
     tasks.push({ index, prefix, protectedValues, ids });
   }
   const translated = new Map(), summaries = [];
+  let batchNumber = 0;
   for (let start = 0; start < segments.length;) {
     const batch = []; let length = 0;
     while (start < segments.length && length + segments[start].text.length <= 4500 && batch.length < 24) { length += segments[start].text.length; batch.push(segments[start++]); }
@@ -44,6 +45,7 @@ export async function translateMarkdown(markdown, provider, { request = requestT
     const batchKey = String(batch[0].id);
     const neutral = s => s.replaceAll(`XMK_${nonce}_`, 'XMK_CACHE_');
     const saved = (!withSummary || cache.summaries?.[batchKey]) && cache[batchKey];
+    onStage({ phase: 'translation', batch: ++batchNumber });
     const output = saved ? saved.map(x=>({...x,text:x.text.replaceAll('XMK_CACHE_',`XMK_${nonce}_`)})) : await request(provider, batch, {withSummary});
     if(withSummary) summaries.push(validateSummary(saved ? cache.summaries[batchKey] : output.summary));
     if (!Array.isArray(output) || output.length !== batch.length) throw new Error('LLM_SEGMENT_MISMATCH');
@@ -66,6 +68,7 @@ export async function translateMarkdown(markdown, provider, { request = requestT
   }
   const result=lines.join('\n');
   if(!withSummary)return result;
+  onStage({ phase: 'summary' });
   const summary=cache.finalSummary || (summaries.length===1 ? summaries[0] : await summarizeMarkdown(summaries.join('\n'),provider,{request}));
   cache.finalSummary=summary;await onBatch(cache);
   return withSummaryBlock(result,summary);

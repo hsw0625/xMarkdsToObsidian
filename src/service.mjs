@@ -1,15 +1,12 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdir, writeFile, open, chmod, access } from 'node:fs/promises';
-import { resolve, dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
-import { createHash } from 'node:crypto';
 import { prepareBootService } from './boot-service.mjs';
+import { projectRoot as root, serviceLabel as label } from './service-identity.mjs';
 
 const exec=promisify(execFile);
-const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
-const label=`com.xmarks-to-obsidian.${createHash('sha256').update(root).digest('hex').slice(0,8)}`;
 const domain=`gui/${process.getuid?.()}`;
 const plist=join(homedir(),'Library/LaunchAgents',`${label}.plist`);
 const xml=s=>s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[c]));

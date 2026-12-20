@@ -3,7 +3,7 @@ import { resolve, join, basename, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import YAML from 'yaml';
 import { atomicJSON, readJSON } from './state.mjs';
-import { findNote, noteId, originalLinks, publishNamedNote } from './note-files.mjs';
+import { findNote, noteId, originalLinks, publishNamedNote, readIdentifiedNote } from './note-files.mjs';
 import { translateMarkdown } from './translate-markdown.mjs';
 import { safeError } from './sync.mjs';
 import { orderedProviders, summarizeMarkdown, withSummaryBlock } from './llm.mjs';
@@ -40,6 +40,26 @@ export async function createTranslationQueue({ stateDir, vault, notes, getConfig
   return {
     enqueue,
     summary() { const jobs = Object.values(state.jobs); return { pending: jobs.filter(x=>x.status==='pending').length, completed: jobs.filter(x=>x.status==='done').length, retrying: jobs.filter(x=>x.status==='pending'&&x.attempts).length, errors: [...new Set(jobs.filter(x=>x.status==='pending'&&x.lastError).map(x=>x.lastError))] }; },
+    async recentFailures() {
+      const failures = job => job.recentProviderFailures || job.providerErrors || [];
+      const time = job => failures(job).at(-1)?.time || job.completedAt || job.createdAt || '';
+      const jobs = Object.values(state.jobs)
+        .filter(job => failures(job).length || job.lastError)
+        .sort((a,b) => time(b).localeCompare(time(a)))
+        .slice(0, 20);
+      return Promise.all(jobs.map(async job => {
+        let model = job.completedModel;
+        if (!model && job.status === 'done' && job.notePath) {
+          const note = await readIdentifiedNote(job.notePath).catch(() => null);
+          if (note?.id === job.id) model = note.metadata.translation_model || note.metadata.summary_model;
+        }
+        return {
+          id: job.id, title: basename(job.originalPath || job.id, '.md'), time: time(job),
+          timeLabel: failures(job).at(-1)?.time ? '最近失败' : job.completedAt ? '任务完成' : '任务加入',
+          done: job.status === 'done', model, lastError: job.lastError, failures: failures(job),
+        };
+      }));
+    },
     async backfill() {
       let count = 0; let files;
       try { files = await readdir(directory); } catch(e) { if(e.code==='ENOENT') return 0; throw e; }
@@ -67,6 +87,7 @@ export async function createTranslationQueue({ stateDir, vault, notes, getConfig
             const links=originalLinks(original.path);
             const { metadata, body } = parseNote(job.snapshot);
             let translated, provider;
+            job.recentProviderFailures ??= (job.providerErrors || []).slice(-8);
             job.providerErrors = [];
             job.providerCaches ??= {};
             for (const candidate of providers) {
@@ -76,8 +97,9 @@ export async function createTranslationQueue({ stateDir, vault, notes, getConfig
               // Retain pre-fallback checkpoints, then isolate each provider's batches.
               job.providerCaches[fingerprint] ??= job.fingerprint === legacyFingerprint ? (job.cache || {}) : {};
               const cache = job.providerCaches[fingerprint];
+              let stage = { phase: job.summaryOnly ? 'summary' : 'translation' };
               try {
-                translated = job.summaryOnly ? withSummaryBlock(body,await summarize(body,candidate)) : await translate(body,candidate,{ withSummary:true, cache, onBatch: async updated=>{
+                translated = job.summaryOnly ? withSummaryBlock(body,await summarize(body,candidate)) : await translate(body,candidate,{ withSummary:true, cache, onStage: current=>{ stage=current; }, onBatch: async updated=>{
                   job.providerCaches[fingerprint] = updated;
                   try { await save(); } catch (cause) { throw new Error('TRANSLATION_CHECKPOINT_FAILED', { cause }); }
                 } });
@@ -86,7 +108,13 @@ export async function createTranslationQueue({ stateDir, vault, notes, getConfig
               } catch (error) {
                 // A local checkpoint failure must not trigger more paid model calls.
                 if (error.message === 'TRANSLATION_CHECKPOINT_FAILED') throw error;
-                job.providerErrors.push({ providerId:candidate.id, model:candidate.model, error:safeError(error) });
+                const failure = {
+                  providerId:candidate.id, model:candidate.model, error:safeError(error),
+                  time:new Date(now()).toISOString(), ...stage,
+                  reason: ['trailing_content','invalid_escape','unclosed_json'].includes(error.reason) ? error.reason : undefined,
+                };
+                job.providerErrors.push(failure);
+                job.recentProviderFailures = [...job.recentProviderFailures, failure].slice(-8);
                 await save();
               }
             }
@@ -106,6 +134,7 @@ export async function createTranslationQueue({ stateDir, vault, notes, getConfig
             const published=await publishNamedNote(job.directory,title||metadata.aliases?.[0]||job.id,job.id,content,{translated:true});
             job.notePath=published.notePath;
             }
+            job.completedModel = provider.model;
           }
           job.status = 'done'; job.completedAt = new Date(now()).toISOString(); job.lastError = null; delete job.cache; delete job.fingerprint; delete job.providerCaches; delete job.snapshot;
         } catch(error) {

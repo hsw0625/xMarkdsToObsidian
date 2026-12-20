@@ -6,9 +6,37 @@ import { join, dirname, resolve } from 'node:path';
 import YAML from 'yaml';
 import { extract, sourceIdentity } from '../src/extract.mjs';
 import { archive } from '../src/archive.mjs';
+import { createWorker } from '../src/worker.mjs';
 
 const fixture = name => readFile(new URL(`../fixtures/${name}.html`, import.meta.url), 'utf8');
 const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=', 'base64');
+
+test('a public X shell is retried with the configured X session and archived as a complete article', async t => {
+  const dir = await mkdtemp(join(tmpdir(),'xmarks-session-'));
+  t.after(() => rm(dir,{recursive:true,force:true}));
+  const url = 'https://x.com/example/status/123';
+  const calls = [];
+  const worker = createWorker({
+    vault:join(dir,'vault'), notes:'Inbox/X', reportDir:join(dir,'reports'),
+    fetchImage:async()=>({bytes:image,mime:'image/png'}),
+  },{
+    rawDir:join(dir,'raw'),
+    getRequest:()=>({headers:{cookie:'test-cookie',authorization:'private-api-header','user-agent':'test-agent'}}),
+    fetchPublic:async()=>({bytes:Buffer.from('<html><title>X</title></html>')}),
+    fetchSession:async (destination,headers)=>{
+      calls.push({destination,headers});
+      return {status:200,text:await fixture('article')};
+    },
+  });
+  const result=await worker({id:'123',url});
+  assert.equal(result.status,'saved');
+  assert.match(await readFile(result.notePath,'utf8'),/After the inline image/);
+  assert.deepEqual(calls,[{
+    destination:url,headers:{accept:'text/html',cookie:'test-cookie','user-agent':'test-agent'},
+  }]);
+  await assert.rejects(worker({id:'124',url:'https://x.com.evil.example/example/status/124'}),/ARTICLE_NOT_FOUND/);
+  assert.equal(calls.length,1);
+});
 
 test('X Article preserves heading, inline image order, list, code, quotation; excludes chrome/replies', async () => {
   const item = extract(await fixture('article'), 'https://x.com/example/status/123');

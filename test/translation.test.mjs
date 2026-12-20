@@ -63,6 +63,53 @@ test('translation preserves code, heading/list structure, local images and link 
   await assert.rejects(translateMarkdown('Please see [the source](https://example.com)',provider,{request:async(_p,s)=>s.map(x=>({id:x.id,text:'丢失链接'}))}),/MARKUP_CHANGED/);
 });
 
+test('translation repairs JSON formatting without guessing content or bypassing validation',async()=>{
+  const fetchReply = content => async () => response({choices:[{finish_reason:'stop',message:{content}}]});
+  const source = [{id:0,text:'Please see the example.'}];
+  const translated = [{id:0,text:'请看示例 {a,}、[b,] 和 "引号"。'}];
+  const summary = '这是一条示例摘要。';
+  const valid = JSON.stringify({segments:translated,summary});
+  const detached = JSON.stringify({segments:translated})+`, "summary":${JSON.stringify(summary)}}`;
+  const trailingCommas = valid.replace('}],"summary"', '},],"summary"').replace(/}$/,',}');
+  const wrapped = '结果如下：\n```json\n' + valid + '\n```\n以上是译文。';
+  for(const reply of [wrapped, detached, trailingCommas]){
+    const result=await requestTranslation(provider,source,{withSummary:true,fetchImpl:fetchReply(reply)});
+    assert.deepEqual([...result],translated);
+    assert.equal(result.summary,summary);
+  }
+  for(const reply of [valid+'\n'+valid, valid.slice(0,-1), valid+`, "summary":${JSON.stringify(summary)}}`]){
+    await assert.rejects(requestTranslation(provider,source,{withSummary:true,fetchImpl:fetchReply(reply)}),/LLM_INVALID_JSON/);
+  }
+  const emptySummary = fetchReply(detached.replace(summary,''));
+  await assert.rejects(requestTranslation(provider,source,{withSummary:true,fetchImpl:emptySummary}),/LLM_INVALID_SUMMARY/);
+  const wrongId = JSON.stringify({segments:[{id:1,text:'译文'}],summary});
+  await assert.rejects(requestTranslation(provider,source,{withSummary:true,fetchImpl:fetchReply(wrongId+'\n处理完成。')}),/LLM_SEGMENT_MISMATCH/);
+  await assert.rejects(translateMarkdown('See [the source](https://example.com).',provider,{
+    withSummary:true,
+    request:(p,s,opts)=>requestTranslation(p,s,{...opts,fetchImpl:fetchReply(valid+'\n处理完成。')}),
+  }),/LLM_MARKUP_CHANGED/);
+});
+
+test('an unrecoverable JSON reply gets one retry on a local model before fallback',async()=>{
+  const source=[{id:0,text:'Please see the example.'}];
+  const valid=JSON.stringify({segments:[{id:0,text:'请看示例。'}],summary:'示例摘要。'});
+  const replies=['{"segments":[',valid];
+  const fetchReply=async()=>response({choices:[{finish_reason:'stop',message:{content:replies.shift()}}]});
+  const local={...provider,baseURL:'http://127.0.0.1:1234/v1'};
+  const result=await requestTranslation(local,source,{withSummary:true,fetchImpl:fetchReply});
+  assert.equal(result.summary,'示例摘要。');
+  assert.equal(replies.length,0);
+
+  for(const [candidate,expectedCalls] of [[local,2],[provider,1]]){
+    let calls=0;
+    await assert.rejects(requestTranslation(candidate,source,{withSummary:true,fetchImpl:async()=>{
+      calls++;
+      return response({choices:[{finish_reason:'stop',message:{content:'{"segments":['}}]});
+    }}),/LLM_INVALID_JSON/);
+    assert.equal(calls,expectedCalls);
+  }
+});
+
 test('long translations checkpoint valid batches and resume without repeating successful calls',async()=>{
   const md=Array.from({length:40},(_,i)=>`Paragraph ${i}: ${'Long article text. '.repeat(20)} **highlight**`).join('\n\n');
   const cache={};let calls=0;
@@ -83,6 +130,32 @@ async function queueHarness(t){
   const options={stateDir,vault,notes,getConfig:()=>config,summarize:async()=> '中文摘要。',now:()=>clock,translate:(md,p,opts)=>translateMarkdown(md,p,{...opts,request:fakeTranslation})};
   return {dir,vault,notes,stateDir,path,original,config,options,tick:()=>clock+=60001};
 }
+
+test('a repaired local response completes the job without calling the fallback model',async t=>{
+  const h=await queueHarness(t);
+  h.config.providers=[
+    {...provider,baseURL:'http://127.0.0.1:1234/v1',model:'local'},
+    {...provider,id:'backup',model:'backup'},
+  ];
+  const called=[];
+  const q=await createTranslationQueue({...h.options,translate:(markdown,p,options)=>translateMarkdown(markdown,p,{
+    ...options,
+    request:async (p,segments,opts)=>{
+      called.push(p.model);
+      const translated=await fakeTranslation(p,segments);
+      const content=JSON.stringify({segments:translated})+`, "summary":${JSON.stringify(translated.summary)}}`;
+      return requestTranslation(p,segments,{...opts,fetchImpl:async()=>response({
+        choices:[{finish_reason:'stop',message:{content}}],
+      })});
+    },
+  })});
+  await q.enqueue(h.path);
+  await q.run();
+  const output=await readFile(join(h.vault,h.notes,'测试译文.zh-CN.md'),'utf8');
+  assert.equal(parseNote(output).metadata.translation_model,'local');
+  assert.match(output,/\[!summary\] 摘要/);
+  assert.deepEqual(called,['local']);
+});
 
 test('queue preserves original bytes, writes bilingual metadata and local image links; restart never overwrites edited translation',async t=>{
   const h=await queueHarness(t),q=await createTranslationQueue(h.options);
@@ -106,6 +179,10 @@ test('disabled queue makes no requests, failed translation remains retryable acr
   await assert.rejects(readFile(join(h.vault,h.notes,'测试译文.zh-CN.md')),/ENOENT/);
   q=await createTranslationQueue(h.options);await q.run();assert.equal(q.summary().completed,0);
   h.tick();await q.run();assert.equal(q.summary().completed,1);
+  const [history]=await q.recentFailures();
+  assert.equal(history.done,true);
+  assert.equal(history.model,provider.model);
+  assert.deepEqual(history.failures.map(f=>f.error),['LLM_HTTP_429']);
 });
 
 test('backfill reads archive metadata, skips Chinese and duplicates, and preserves unrelated files',async t=>{
@@ -183,7 +260,11 @@ test('running service: configure local provider, test connection, enable and bac
     const body=JSON.parse(Buffer.concat(chunks).toString());
     const input=JSON.parse(body.messages[1].content);
     requests++;
-    if(body.model==='fail-test'){res.statusCode=429;res.end('rate limited');return;}
+    if(body.model==='fail-test'){
+      res.setHeader('Content-Type','application/json');
+      res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'{"segments":[]} {"text":"private-model-output"}'}}]}));
+      return;
+    }
     if(body.model==='backup-test')await backupGate;
     const segments=await fakeTranslation(provider,input.segments);
     res.setHeader('Content-Type','application/json');res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify({segments,summary:segments.summary})}}]}));
@@ -233,7 +314,7 @@ test('running service: configure local provider, test connection, enable and bac
 
   assert.equal((await post('backfill',{})).status,303);
   assert.equal((await post('settings',{enabled:'on',activeProvider:id})).status,303);
-  await wait(async()=>requests===3);
+  await wait(async()=>requests===4);
   try {
     assert.equal((await(await fetch(base+'/status')).json()).running,true);
     assert.equal((await post('move',{id,direction:'down'})).status,303);
@@ -253,7 +334,25 @@ test('running service: configure local provider, test connection, enable and bac
   assert.equal(await readFile(h.path,'utf8'),h.original);
   const metadata=parseNote(await readFile(join(h.vault,h.notes,'测试译文.zh-CN.md'),'utf8')).metadata;
   assert.equal(metadata.translation_status,'completed');assert.equal(metadata.translation_model,'backup-test');
-  assert.equal(requests,3); // Single connection test, failed primary, successful backup.
+  assert.equal(requests,4); // Connection test, primary plus one retry, then backup.
+  await writeFile(join(h.stateDir,'service.log'), [
+    'private-log-line',
+    JSON.stringify({
+      time: '2026-12-16T11:00:00.000Z', knownBookmarks: 42, completed: 3,
+      pending: 1, lastError: 'AUTH_EXPIRED', jobErrors: ['MEDIA_INCOMPLETE'],
+      raw: 'private-log-data',
+    }),
+  ].join('\n'));
+  assert.match(html,/href="\/logs"/);
+  const logs=await fetch(base+'/logs');
+  assert.equal(logs.status,200);
+  const logPage=await logs.text();
+  assert.match(logPage,/LLM_INVALID_JSON/);
+  assert.match(logPage,/第 1 批/);
+  assert.match(logPage,/JSON 对象后还有额外内容/);
+  assert.match(logPage,/backup-test/);
+  assert.match(logPage,/AUTH_EXPIRED.*MEDIA_INCOMPLETE/);
+  assert.doesNotMatch(logPage,/private-model-output|private-log-|mock_token_for_test|secret-key/);
 
   assert.equal((await post('delete',{id})).status,303);
   const afterLastDelete=await readJSON(join(h.stateDir,'llm.json'));
