@@ -5,6 +5,7 @@ import YAML from 'yaml';
 import { atomicJSON, readJSON } from './state.mjs';
 import { findNote, noteId, originalLinks, publishNamedNote, readIdentifiedNote } from './note-files.mjs';
 import { translateMarkdown } from './translate-markdown.mjs';
+import { translateFigures } from './figures.mjs';
 import { safeError } from './sync.mjs';
 import { orderedProviders, summarizeMarkdown, withSummaryBlock } from './llm.mjs';
 
@@ -15,7 +16,7 @@ export function parseNote(text) {
   if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) throw new Error('TRANSLATION_INVALID_NOTE');
   return { metadata, body: match[2] };
 }
-export async function createTranslationQueue({ stateDir, vault, notes, getConfig, translate = translateMarkdown, summarize = summarizeMarkdown, now = () => Date.now() }) {
+export async function createTranslationQueue({ stateDir, vault, notes, attachments, getConfig, translate = translateMarkdown, summarize = summarizeMarkdown, convertFigure, now = () => Date.now() }) {
   const statePath = join(stateDir, 'translation-state.json');
   const directory = resolve(vault, notes);
   if (!directory.startsWith(resolve(vault) + sep)) throw new Error('INVALID_DESTINATION');
@@ -93,9 +94,12 @@ export async function createTranslationQueue({ stateDir, vault, notes, getConfig
             for (const candidate of providers) {
               const identity = [candidate.id,candidate.type,candidate.baseURL,candidate.model,candidate.maxTokens,body];
               const legacyFingerprint = createHash('sha256').update(JSON.stringify(identity)).digest('hex');
-              const fingerprint = createHash('sha256').update(JSON.stringify([...identity,candidate.tokenParameter,'summary-v1'])).digest('hex');
+              const effort = candidate.type === 'openai' && candidate.reasoningEffort;
+              const requestSettings = [...identity,candidate.tokenParameter,'summary-v1'];
+              if (effort) requestSettings.push(effort);
+              const fingerprint = createHash('sha256').update(JSON.stringify(requestSettings)).digest('hex');
               // Retain pre-fallback checkpoints, then isolate each provider's batches.
-              job.providerCaches[fingerprint] ??= job.fingerprint === legacyFingerprint ? (job.cache || {}) : {};
+              job.providerCaches[fingerprint] ??= !effort && job.fingerprint === legacyFingerprint ? (job.cache || {}) : {};
               const cache = job.providerCaches[fingerprint];
               let stage = { phase: job.summaryOnly ? 'summary' : 'translation' };
               try {
@@ -126,6 +130,21 @@ export async function createTranslationQueue({ stateDir, vault, notes, getConfig
               try {await writeFile(tmp,`---\n${YAML.stringify(meta)}---\n${translated}`);await rename(tmp,original.path);}finally{await rm(tmp,{force:true});}
               job.notePath=original.path;
             } else {
+            const figureProvider = providers.find(p=>p.id===config.figureProvider);
+            if (figureProvider && attachments && job.directory===directory) {
+              try {
+                const result = await translateFigures(translated, { vault, attachments, directory, id:job.id,
+                  stateDir, provider:figureProvider, glossary:config.figureTerms, convert:convertFigure });
+                translated = result.markdown;
+                job.figures = result.stats;
+              } catch {
+                job.figures = {error:'FIGURE_PROCESS_FAILED'};
+              }
+              if (job.figures.error) {
+                const failure = { phase:'figure', model:figureProvider.model, error:job.figures.error, time:new Date(now()).toISOString() };
+                job.recentProviderFailures = [...job.recentProviderFailures,failure].slice(-8);
+              }
+            }
             const title = translated.match(/^\s*# (.+)/)?.[1];
             const meta = { ...metadata, aliases: [...new Set([...(Array.isArray(metadata.aliases)?metadata.aliases:[]), ...(title?[title]:[])])],
               summary_status:'completed', language: 'zh-CN', translation_status: 'completed', translated_at: new Date(now()).toISOString(),

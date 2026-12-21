@@ -135,10 +135,17 @@ try {
       } else if(action==='settings') {
         candidate.activeProvider=form.get('activeProvider')||'';
         candidate.enabled=form.get('enabled')==='on';
+        if(form.has('figureProvider')) {
+          candidate.figureProvider=form.get('figureProvider');
+          if(candidate.figureProvider&&!candidate.providers.some(p=>p.id===candidate.figureProvider)) throw new Error('LLM_PROVIDER_NOT_FOUND');
+          candidate.figureTerms=(form.get('figureTerms')||'').trim();
+          if(candidate.figureTerms.length>1000) throw new Error('LLM_INVALID_FIGURE_TERMS');
+        }
         if(candidate.enabled&&!candidate.providers.some(p=>p.id===candidate.activeProvider)) throw new Error('LLM_SELECT_PROVIDER');
       } else if(action==='delete') {
         if(!existing) throw new Error('LLM_PROVIDER_NOT_FOUND');
         candidate.providers=candidate.providers.filter(p=>p.id!==id);
+        if(candidate.figureProvider===id) candidate.figureProvider='';
         if(candidate.activeProvider===id || candidate.providers.length===0) {
           candidate.activeProvider=candidate.providers[0]?.id || '';
         }

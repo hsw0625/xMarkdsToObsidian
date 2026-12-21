@@ -79,7 +79,7 @@ export function renderRunLogs({ failures, sync, syncUnavailable }) {
       ? `<a href="https://x.com/i/status/${job.id}" target="_blank" rel="noreferrer">${escape(job.title)}</a>`
       : escape(job.title);
     const attempts = job.failures.map(failure => {
-      const stage = failure.phase === 'summary' ? '摘要' :
+      const stage = failure.phase === 'figure' ? '配图翻译，已保留对应原图' : failure.phase === 'summary' ? '摘要' :
         Number.isInteger(failure.batch) ? `翻译第 ${failure.batch} 批` : '';
       const line = [failure.model, stage, describeError(failure.error, failure.reason)].filter(Boolean).join(' · ');
       return `<li>${escape(line)}${failure.time ? ` <small>${escape(timestamp(failure.time))}</small>` : ''}</li>`;

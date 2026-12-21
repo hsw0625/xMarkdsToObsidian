@@ -95,7 +95,14 @@ export function setupServer({ port, status, configure, configureTranslation, con
     const info = status();
     res.setHeader('Content-Type','text/html; charset=utf-8');
     res.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>X 书签增量同步</title>
-<style>body{font:16px/1.7 system-ui;max-width:900px;margin:48px auto;padding:0 24px;color:#172b36;background:#f7faf9}h1{font-size:28px}section{background:white;padding:24px;margin:20px 0;border:1px solid #dce7e2;border-radius:12px}textarea{box-sizing:border-box;width:100%;height:160px;font:13px monospace;padding:12px}button{padding:12px 20px;background:#12664f;color:white;border:0;border-radius:6px;font-size:16px;cursor:pointer}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere}small{color:#50655c;display:block}a{color:#12664f}.fields{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:20px 0}.wide{grid-column:1/-1}input:not([type=checkbox]):not([type=hidden]),select{display:block;box-sizing:border-box;width:100%;padding:10px;border:1px solid #acbfb5;border-radius:5px;font:inherit}details{border-top:1px solid #dce7e2;padding:16px 0}summary{cursor:pointer;font-weight:600}.actions{display:flex;gap:16px;flex-wrap:wrap}.actions form{flex:1}.error,[role=alert]{color:#90421c}.danger{background:#a3322d}@media(max-width:600px){.fields{grid-template-columns:1fr}}</style>
+<style>body{font:16px/1.7 system-ui;max-width:900px;margin:48px auto;padding:0 24px;color:#172b36;background:#f7faf9}h1{font-size:28px}section{background:white;padding:24px;margin:20px 0;border:1px solid #dce7e2;border-radius:12px}textarea{box-sizing:border-box;width:100%;height:160px;font:13px monospace;padding:12px}button{padding:12px 20px;background:#12664f;color:white;border:0;border-radius:6px;font-size:16px;cursor:pointer}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere}small{color:#50655c;display:block}a{color:#12664f}.fields{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:20px 0}.wide{grid-column:1/-1}input:not([type=checkbox]):not([type=hidden]),select{display:block;box-sizing:border-box;width:100%;padding:10px;border:1px solid #acbfb5;border-radius:5px;font:inherit}details{border-top:1px solid #dce7e2;padding:16px 0}summary{cursor:pointer;font-weight:600}.actions{display:flex;gap:16px;flex-wrap:wrap}.actions form{flex:1}.error,[role=alert]{color:#90421c}.danger{background:#a3322d}@media(max-width:600px){.fields{grid-template-columns:1fr}}
+.provider-row{border-top:1px solid #dce7e2;padding:16px 0;overflow-wrap:anywhere}
+.provider-actions{display:flex;align-items:flex-start;flex-wrap:wrap;gap:8px;margin-top:8px}
+.provider-actions form[action="/llm/delete"]{margin-left:auto}
+.provider-actions [role=alert]:empty{margin:0}
+.edit-provider[aria-expanded=true]{background:#0b4737}
+@media(max-width:600px){.provider-actions button{padding:12px 10px}}
+</style>
 <h1>X 书签 → Obsidian</h1><p>首次只记录已有书签；之后每 ${escape(info.intervalSeconds)} 秒检查一次，仅保存新增条目。</p>
 ${runLogs?'<p><a href="/logs">查看运行日志</a></p>':''}
 <section><h2>监听状态</h2><p>${info.configured?'已配置登录态':'等待本机配置'} · ${info.running?'正在同步':'等待下一次检查'}</p><p>笔记目录：${escape(info.destination)}</p><pre>${escape(JSON.stringify(info.sync,null,2))}</pre><a href="/">刷新状态</a> · <a href="/status">查看状态 JSON</a>
@@ -113,6 +120,12 @@ ${info.telegram?telegramUI(info.telegram,csrf):''}
 <ol><li>在你已登录 X 的浏览器里打开 <a href="https://x.com/i/bookmarks" target="_blank" rel="noreferrer">书签页</a>。</li><li>打开开发者工具（Mac：⌥⌘I），进入 Network / 网络，筛选 <code>Bookmarks</code>，刷新页面。</li><li>找到地址以 <code>/i/api/graphql/…/Bookmarks?</code> 开头、成功返回 JSON 的 GET 请求。右键 → Copy → Copy as cURL (bash)。不要复制 CreateBookmark 或 DeleteBookmark。</li><li>粘贴到下面。此内容含登录凭据，只在本机页面提交，不要发到聊天里。</li></ol>
 <form method="post" action="/setup" autocomplete="off"><input type="hidden" name="csrf" value="${csrf}"><label for="request">Bookmarks 请求</label><textarea id="request" name="request" required spellcheck="false" autocomplete="off" placeholder="curl 'https://x.com/i/api/graphql/…/Bookmarks?…' …"></textarea><p><button type="submit">验证并启动增量监听</button></p><p role="alert" id="setup-message" aria-live="polite"></p></form>
 <script nonce="${scriptNonce}">
+document.querySelectorAll('.edit-provider').forEach(button => button.addEventListener('click', () => {
+  const editor = document.getElementById(button.getAttribute('aria-controls'));
+  editor.hidden = !editor.hidden;
+  button.setAttribute('aria-expanded', String(!editor.hidden));
+  button.textContent = editor.hidden ? '编辑配置' : '收起配置';
+}));
 document.querySelectorAll('form').forEach(form => form.addEventListener('submit', async event => {
   event.preventDefault();
   const form = event.currentTarget, button = form.querySelector('button');

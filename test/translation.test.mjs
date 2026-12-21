@@ -21,6 +21,12 @@ const fakeTranslation=async(_provider,segments)=>Object.assign(segments.map(s=>(
 test('provider configuration validates destinations, retains keys only for unchanged endpoints, never exposes keys',()=>{
   const p=providerFromForm(form());
   assert.equal(providerFromForm(form({apiKey:''}),p).apiKey,p.apiKey);
+  const edited=providerFromForm(form({apiKey:'',reasoningEffort:'low'}),p);
+  assert.equal(edited.id,p.id);
+  assert.equal(edited.apiKey,p.apiKey);
+  assert.equal(edited.reasoningEffort,'low');
+  assert.equal(providerFromForm(form({reasoningEffort:''}),edited).reasoningEffort,undefined);
+  assert.throws(()=>providerFromForm(form({reasoningEffort:'two words'})),/LLM_INVALID_REASONING_EFFORT/);
   assert.throws(()=>providerFromForm(form({baseURL:'https://other.example/v1',apiKey:''}),p),/REENTER_KEY/);
   for(const baseURL of ['http://remote.example/v1','https://user:password@example.com','https://example.com?key=secret','file:///tmp/key']) assert.throws(()=>providerFromForm(form({baseURL})),/INVALID_URL/);
   assert.equal(providerFromForm(form({baseURL:'http://127.0.0.1:1234/v1',apiKey:''})).apiKey,'');
@@ -33,11 +39,12 @@ test('provider configuration validates destinations, retains keys only for uncha
 test('all three adapters send the correct protocol and reject truncation, bad IDs and private error bodies',async()=>{
   const segments=[{id:0,text:'Hello'}], translated={segments:[{id:0,text:'你好'}]};
   for(const type of ['openai','anthropic','gemini']){
-    const p={...provider,type};
+    const p={...provider,type,reasoningEffort:'low'};
     const payload=type==='openai'?{choices:[{finish_reason:'stop',message:{content:JSON.stringify(translated)}}]}:type==='anthropic'?{stop_reason:'end_turn',content:[{type:'text',text:JSON.stringify(translated)}]}:{candidates:[{finishReason:'STOP',content:{parts:[{text:JSON.stringify(translated)}]}}]};
     const output=await requestTranslation(p,segments,{fetchImpl:async(url,opts)=>{
       assert.equal(opts.redirect,'error');assert.doesNotMatch(url,/secret-key/);
       const body=JSON.parse(opts.body);assert.ok(opts.signal);
+      assert.equal(body.reasoning_effort,type==='openai'?'low':undefined);
       if(type==='openai'){assert.match(url,/chat\/completions$/);assert.equal(opts.headers.Authorization,'Bearer secret-key');assert.equal(body.max_tokens,8192);}
       if(type==='anthropic'){assert.match(url,/messages$/);assert.equal(opts.headers['x-api-key'],'secret-key');assert.equal(body.max_tokens,8192);}
       if(type==='gemini'){assert.match(url,/models\/test:generateContent$/);assert.equal(opts.headers['x-goog-api-key'],'secret-key');}
@@ -252,6 +259,7 @@ test('open page renews stale CSRF after server restart, preserves inputs and exe
 
 test('running service: configure local provider, test connection, enable and backfill; real HTTP pipeline publishes only translation',async t=>{
   const h=await queueHarness(t);let requests=0, releaseBackup;
+  const reasoningSent=[];
   const backupGate=new Promise(resolve=>{releaseBackup=resolve;});
   t.after(()=>releaseBackup());
   const api=createServer(async(req,res)=>{
@@ -260,6 +268,7 @@ test('running service: configure local provider, test connection, enable and bac
     const body=JSON.parse(Buffer.concat(chunks).toString());
     const input=JSON.parse(body.messages[1].content);
     requests++;
+    reasoningSent.push(body.reasoning_effort);
     if(body.model==='fail-test'){
       res.setHeader('Content-Type','application/json');
       res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'{"segments":[]} {"text":"private-model-output"}'}}]}));
@@ -300,9 +309,32 @@ test('running service: configure local provider, test connection, enable and bac
   assert.equal((await post('test',{id})).status,200);assert.equal(requests,1);
   const endpoint=`http://127.0.0.1:${api.address().port}/v1`;
   assert.equal((await post('provider',{name:'Backup',type:'openai',baseURL:endpoint,model:'backup-test',apiKey:''})).status,303);
-  assert.equal((await post('provider',{id,name:'Local test',type:'openai',baseURL:endpoint,model:'fail-test',apiKey:''})).status,303);
+  const editorDOM=new JSDOM(await(await fetch(base)).text(),{url:base,runScripts:'outside-only'});
+  const doc=editorDOM.window.document;
+  editorDOM.window.eval(doc.querySelector('script').textContent);
+  const [actions,backupActions]=doc.querySelectorAll('.provider-actions');
+  assert.deepEqual([...actions.querySelectorAll('button')].map(b=>b.textContent),['上移','下移','编辑配置','删除模型']);
+  const edit=actions.querySelector('button[type="button"]');
+  const editor=doc.getElementById(edit.getAttribute('aria-controls'));
+  assert.equal(editor.querySelector('[name="id"]').value,id);
+  assert.equal(editor.hidden,true);
+  edit.click();
+  assert.equal(editor.hidden,false);
+  assert.equal(edit.getAttribute('aria-expanded'),'true');
+  assert.equal(doc.getElementById(backupActions.querySelector('[aria-controls]').getAttribute('aria-controls')).hidden,true);
+  edit.click();
+  assert.equal(editor.hidden,true);
+  assert.equal(edit.getAttribute('aria-expanded'),'false');
+  edit.click();
+  const fields=new URLSearchParams([...new editorDOM.window.FormData(editor.querySelector('form'))]);
+  fields.set('model','fail-test');
+  fields.set('reasoningEffort','low');
+  assert.equal((await post('provider',Object.fromEntries(fields))).status,303);
+  editorDOM.window.close();
   status=await(await fetch(base+'/status')).json();
   assert.deepEqual(status.translation.providers.map(p=>p.model),['fail-test','backup-test']);
+  assert.equal(status.translation.providers[0].id,id);
+  assert.equal(status.translation.providers[0].reasoningEffort,'low');
   assert.match(await(await fetch(base)).text(),/尝试顺序：Local test · fail-test → Backup · backup-test/);
   assert.equal((await post('move',{id,direction:'down'})).status,303);
   status=await(await fetch(base+'/status')).json();
@@ -313,7 +345,14 @@ test('running service: configure local provider, test connection, enable and bac
   assert.equal((await post('move',{id,direction:'up'})).status,303);
 
   assert.equal((await post('backfill',{})).status,303);
-  assert.equal((await post('settings',{enabled:'on',activeProvider:id})).status,303);
+  const figureProvider=status.translation.providers[0].id;
+  assert.equal((await post('settings',{enabled:'on',activeProvider:id,figureProvider:'missing'})).status,400);
+  assert.equal((await post('settings',{enabled:'on',activeProvider:id,figureProvider,figureTerms:'Acme, LLM'})).status,303);
+  const settingsPage=new JSDOM(await(await fetch(base)).text());
+  const settings=settingsPage.window.document.querySelector('form[action="/llm/settings"]');
+  assert.equal(settings.elements.figureProvider.value,figureProvider);
+  assert.equal(settings.elements.figureTerms.value,'Acme, LLM');
+  settingsPage.window.close();
   await wait(async()=>requests===4);
   try {
     assert.equal((await(await fetch(base+'/status')).json()).running,true);
@@ -327,6 +366,7 @@ test('running service: configure local provider, test connection, enable and bac
     const afterDelete=(await(await fetch(base+'/status')).json()).translation;
     assert.equal(afterDelete.enabled,true);
     assert.equal(afterDelete.activeProvider,id);
+    assert.equal(afterDelete.figureProvider,'');
     assert.deepEqual(afterDelete.providers.map(p=>p.id),[id]);
   } finally { releaseBackup(); }
   status=await wait(async()=>{const s=await(await fetch(base+'/status')).json();return s.translation.completed===1?s:null;});
@@ -335,6 +375,7 @@ test('running service: configure local provider, test connection, enable and bac
   const metadata=parseNote(await readFile(join(h.vault,h.notes,'测试译文.zh-CN.md'),'utf8')).metadata;
   assert.equal(metadata.translation_status,'completed');assert.equal(metadata.translation_model,'backup-test');
   assert.equal(requests,4); // Connection test, primary plus one retry, then backup.
+  assert.deepEqual(reasoningSent,[undefined,'low','low',undefined]);
   await writeFile(join(h.stateDir,'service.log'), [
     'private-log-line',
     JSON.stringify({
