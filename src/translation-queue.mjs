@@ -1,13 +1,15 @@
 import { readFile, readdir, writeFile, rename, rm } from 'node:fs/promises';
-import { resolve, join, basename, sep } from 'node:path';
+import { resolve, join, basename, dirname, relative, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import YAML from 'yaml';
 import { atomicJSON, readJSON } from './state.mjs';
 import { findNote, noteId, originalLinks, publishNamedNote, readIdentifiedNote } from './note-files.mjs';
 import { translateMarkdown } from './translate-markdown.mjs';
 import { translateFigures } from './figures.mjs';
+import { clipLinks, relativeLink } from './clipper-media.mjs';
 import { safeError } from './sync.mjs';
 import { orderedProviders, summarizeMarkdown, withSummaryBlock } from './llm.mjs';
+import { mergeTags, tagVocabulary, topicTags, updateNoteTopics } from './tags.mjs';
 
 export function parseNote(text) {
   const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
@@ -24,18 +26,21 @@ export async function createTranslationQueue({ stateDir, vault, notes, attachmen
   if (state.version !== 1 || !state.jobs || state.destination !== directory) throw new Error('TRANSLATION_STATE_INVALID');
   for(const job of Object.values(state.jobs)) job.directory??=state.destination;
   const save = () => atomicJSON(statePath,state);
-  const enqueue = async notePath => {
+  const enqueue = async (notePath, originalFolder=notes) => {
     const file = basename(notePath);
-    if (!file.endsWith('.md') || resolve(notePath) !== join(directory,file)) throw new Error('TRANSLATION_INVALID_PATH');
+    const originalDirectory=resolve(vault,originalFolder);
+    if (!originalDirectory.startsWith(resolve(vault)+sep) || !file.endsWith('.md') || resolve(notePath) !== join(originalDirectory,file)) throw new Error('TRANSLATION_INVALID_PATH');
     const snapshot = await readFile(notePath,'utf8');
     let parsed;try{parsed=parseNote(snapshot);}catch{return false;}
     const { metadata, body } = parsed, id=noteId(metadata);
-    if(!id||!/^\d+$/.test(id)||metadata.translation_status==='completed') return false;
+    const clip=metadata.content_type==='web-clip' && metadata.archive_id===id && /^[a-f0-9]{20}$/.test(id);
+    if(!id||(!clip&&!/^\d+$/.test(id))||metadata.translation_status==='completed') return false;
+    if(!clip&&originalDirectory!==directory)throw new Error('TRANSLATION_INVALID_PATH');
     if (Object.values(state.jobs).some(job=>job.id===id&&job.directory===directory)) return false;
     const summaryOnly = metadata.original_language === 'zh' && !/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(body);
     if(summaryOnly && metadata.summary_status==='completed')return false;
     const key=createHash('sha256').update(JSON.stringify([directory,id])).digest('hex');
-    state.jobs[key] = { id, directory, originalPath:resolve(notePath), status: 'pending', summaryOnly, snapshot, attempts: 0, nextAttemptAt: 0, cache: {}, createdAt: new Date(now()).toISOString() };
+    state.jobs[key] = { id, directory, originalPath:resolve(notePath), ...(clip?{clipVault:resolve(vault)}:{}), status: 'pending', summaryOnly, snapshot, attempts: 0, nextAttemptAt: 0, cache: {}, createdAt: new Date(now()).toISOString() };
     await save(); return true;
   };
   return {
@@ -79,15 +84,23 @@ export async function createTranslationQueue({ stateDir, vault, notes, attachmen
           if (existing) {
             job.notePath=existing.path;
           } else {
-            const original=await findNote(job.directory,job.id);
+            const original=await findNote(job.clipVault?dirname(job.originalPath):job.directory,job.id);
             if(!original)throw new Error('ORIGINAL_NOTE_MISSING');
             if(job.summaryOnly && original.metadata.summary_status==='completed') {
               job.status='done';job.notePath=original.path;delete job.snapshot;await save();continue;
             }
             job.originalPath=original.path;
             const links=originalLinks(original.path);
-            const { metadata, body } = parseNote(job.snapshot);
-            let translated, provider;
+            const { metadata, body:sourceBody } = parseNote(job.snapshot);
+            const from=dirname(original.path);
+            const separate=job.clipVault && from!==job.directory;
+            if(separate){
+              links.markdown=relativeLink(job.directory,original.path);
+              links.wiki='[['+relative(job.clipVault,original.path).split(sep).join('/').slice(0,-3)+']]';
+            }
+            const body=separate?clipLinks(sourceBody,from,job.directory):sourceBody;
+            let translated, provider, topics = [];
+            const vocabulary = await tagVocabulary([job.directory,from],body).catch(()=>[]);
             job.recentProviderFailures ??= (job.providerErrors || []).slice(-8);
             job.providerErrors = [];
             job.providerCaches ??= {};
@@ -103,10 +116,13 @@ export async function createTranslationQueue({ stateDir, vault, notes, attachmen
               const cache = job.providerCaches[fingerprint];
               let stage = { phase: job.summaryOnly ? 'summary' : 'translation' };
               try {
-                translated = job.summaryOnly ? withSummaryBlock(body,await summarize(body,candidate)) : await translate(body,candidate,{ withSummary:true, cache, onStage: current=>{ stage=current; }, onBatch: async updated=>{
+                translated = job.summaryOnly ? withSummaryBlock(body,await summarize(body,candidate,{
+                  tagVocabulary:vocabulary, onTags:tags=>{ cache.topics=tags; }
+                })) : await translate(body,candidate,{ withSummary:true, tagVocabulary:vocabulary, cache, onStage: current=>{ stage=current; }, onBatch: async updated=>{
                   job.providerCaches[fingerprint] = updated;
                   try { await save(); } catch (cause) { throw new Error('TRANSLATION_CHECKPOINT_FAILED', { cause }); }
                 } });
+                topics = topicTags(cache.topics,vocabulary);
                 provider = candidate;
                 break;
               } catch (error) {
@@ -123,6 +139,7 @@ export async function createTranslationQueue({ stateDir, vault, notes, attachmen
               }
             }
             if (!provider) throw new Error(providers.length === 1 ? job.providerErrors[0].error : 'LLM_ALL_PROVIDERS_FAILED');
+            if (topics.length) metadata.tags = mergeTags(metadata.tags,topics);
             if(job.summaryOnly) {
               if(await readFile(original.path,'utf8')!==job.snapshot)throw new Error('ORIGINAL_NOTE_CHANGED');
               const meta={...metadata,summary_status:'completed',summary_provider:provider.name,summary_model:provider.model};
@@ -152,6 +169,13 @@ export async function createTranslationQueue({ stateDir, vault, notes, attachmen
             const content = `---\n${YAML.stringify(meta)}---\n\n> 中文译文 · [查看原文](${links.markdown}) · AI 翻译，请结合原文核对。\n\n${translated.trim()}\n\n> [!quote]- 展开原文对照\n> !${links.wiki}\n`;
             const published=await publishNamedNote(job.directory,title||metadata.aliases?.[0]||job.id,job.id,content,{translated:true});
             job.notePath=published.notePath;
+            if (topics.length) {
+              try { await updateNoteTopics(original.path, job.snapshot, topics); }
+              catch (error) {
+                // Never overwrite a user's edits or retry paid translation over a tag write.
+                job.recentProviderFailures.push({phase:'tags',model:provider.model,error:safeError(error),time:new Date(now()).toISOString()});
+              }
+            }
             }
             job.completedModel = provider.model;
           }

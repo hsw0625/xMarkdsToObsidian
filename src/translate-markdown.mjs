@@ -3,7 +3,7 @@ import { requestTranslation, validateSummary, summarizeMarkdown, withSummaryBloc
 
 // Keep layout, code, images and link targets outside the model's control.
 // The archiver produces ATX headings, fenced code and inline Markdown links.
-export async function translateMarkdown(markdown, provider, { request = requestTranslation, onBatch = async () => {}, onStage = () => {}, cache = {}, withSummary = false } = {}) {
+export async function translateMarkdown(markdown, provider, { request = requestTranslation, onBatch = async () => {}, onStage = () => {}, cache = {}, withSummary = false, tagVocabulary } = {}) {
   const nonce = randomBytes(6).toString('hex');
   const lines = markdown.split('\n'), segments = [], tasks = [];
   let fence = null;
@@ -46,7 +46,8 @@ export async function translateMarkdown(markdown, provider, { request = requestT
     const neutral = s => s.replaceAll(`XMK_${nonce}_`, 'XMK_CACHE_');
     const saved = (!withSummary || cache.summaries?.[batchKey]) && cache[batchKey];
     onStage({ phase: 'translation', batch: ++batchNumber });
-    const output = saved ? saved.map(x=>({...x,text:x.text.replaceAll('XMK_CACHE_',`XMK_${nonce}_`)})) : await request(provider, batch, {withSummary});
+    const single = withSummary && batch.length === segments.length && tagVocabulary;
+    const output = saved ? saved.map(x=>({...x,text:x.text.replaceAll('XMK_CACHE_',`XMK_${nonce}_`)})) : await request(provider, batch, {withSummary, ...(single ? {tagVocabulary} : {})});
     if(withSummary) summaries.push(validateSummary(saved ? cache.summaries[batchKey] : output.summary));
     if (!Array.isArray(output) || output.length !== batch.length) throw new Error('LLM_SEGMENT_MISMATCH');
     for (let i = 0; i < batch.length; i++) {
@@ -59,6 +60,7 @@ export async function translateMarkdown(markdown, provider, { request = requestT
       // Escape model-generated Markdown/HTML; original markup is restored later.
       translated.set(input.id, result.text.split(/(XMK_[a-f0-9]+_\d+_END)/g).map(part => /^XMK_[a-f0-9]+_\d+_END$/.test(part) ? part : part.replace(/[\\`*_[\]<>|~]/g,'\\$&')).join(''));
     }
+    if (!saved && single) cache.topics = output.tags || [];
     if (!saved) { if(withSummary){ cache.summaries ??= {}; cache.summaries[batchKey]=output.summary; } cache[batchKey] = output.map(x=>({...x,text:neutral(x.text)})); await onBatch(cache); }
   }
   for (const task of tasks) {
@@ -69,7 +71,9 @@ export async function translateMarkdown(markdown, provider, { request = requestT
   const result=lines.join('\n');
   if(!withSummary)return result;
   onStage({ phase: 'summary' });
-  const summary=cache.finalSummary || (summaries.length===1 ? summaries[0] : await summarizeMarkdown(summaries.join('\n'),provider,{request}));
+  const summary=cache.finalSummary || (summaries.length===1 ? summaries[0] : await summarizeMarkdown(summaries.join('\n'),provider,{
+    request, tagVocabulary, onTags: tags => { cache.topics = tags || []; }
+  }));
   cache.finalSummary=summary;await onBatch(cache);
   return withSummaryBlock(result,summary);
 }

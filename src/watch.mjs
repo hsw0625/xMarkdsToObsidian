@@ -11,6 +11,7 @@ import { outputFromForm, destinationFor, saveOutputChange, recoverOutputChange }
 import { createTelegramNotifier, emptyTelegram, sendTelegramMessage, telegramFromForm } from './telegram.mjs';
 import { readRecentSync } from './run-logs.mjs';
 import { isManagedService } from './service-identity.mjs';
+import { createClipper, checkClipFolders, clipInterval } from './clipper.mjs';
 
 const { values } = parseArgs({ options: { once:{type:'boolean'}, 'state-dir':{type:'string',default:'.local'}, port:{type:'string',default:'8765'} } });
 const dir=resolve(values['state-dir']);
@@ -37,13 +38,23 @@ try {
   let telegram = await readJSON(telegramPath, emptyTelegram());
   let notifier = createTelegramNotifier();
   let translations=await createTranslationQueue({stateDir:dir,...config,getConfig:()=>llm});
+  const clipper=await createClipper({stateDir:dir,getConfig:()=>config,enqueue:(file,folder)=>translations.enqueue(file,folder)});
+  let nextClip=0;
   const workerOptions = { getRequest: () => request };
   let archiveItem=createWorker(config,workerOptions);
   const processItem=async job=>{const result=await archiveItem(job);await translations.enqueue(result.notePath);return result;};
-  const run=async () => {
-    if(running||configuring||outputBlocked||stopped||(!request&&!llm.enabled)) return;
+  const run=async (clipOnly=false) => {
+    if(running||configuring||outputBlocked||stopped) return;
     running=true;
     try {
+      if(clipper.active()&&Date.now()>=nextClip){
+        await clipper.scan();
+        nextClip=Date.now()+clipInterval;
+      }
+      if(clipOnly){
+        if(llm.enabled&&translations.summary().pending)await translations.run();
+        return;
+      }
       if(request&&!discoveryPaused) {
         summary=await synchronize({
           statePath, scope:request.scope, destination, fetchPage:createSource(request),
@@ -54,7 +65,10 @@ try {
       await notifier.flush(telegram);
       await translations.run();
       errors=summary.lastError?errors+1:0;
-    } catch(error) { summary={...summary,lastError:safeError(error)}; errors++; }
+    } catch(error) {
+      if(clipOnly){console.error(safeError(error));return;}
+      summary={...summary,lastError:safeError(error)}; errors++;
+    }
     finally { running=false; }
     const needsSetup=/^(AUTH_EXPIRED|SESSION_CHANGED|DESTINATION_CHANGED|STATE_|X_SCHEMA_CHANGED|X_API_ERROR|X_HTTP_400|X_HTTP_404)/.test(summary.lastError||'');
     discoveryPaused=needsSetup;
@@ -63,7 +77,7 @@ try {
     console.log(JSON.stringify({time:new Date().toISOString(),...summary,nextCheckAt:Number.isFinite(nextRun)?new Date(nextRun).toISOString():null}));
   };
   if(values.once) {
-    if(!request) throw new Error('SETUP_REQUIRED: run npm run watch and open http://127.0.0.1:8765');
+    if(!request&&!clipper.active()) throw new Error('SETUP_REQUIRED: run npm run watch and open http://127.0.0.1:8765');
     await run(); if(summary.lastError) process.exitCode=1;
     await unlock(); unlock=null;
   } else {
@@ -82,7 +96,12 @@ try {
       ]);
       return { sync: sync || [], syncUnavailable: sync === null, failures };
     };
-    const server=setupServer({port,runLogs,restart,status:()=>({configured:!!request,running,intervalSeconds:config.intervalSeconds,destination:join(config.vault,config.notes),output:{vault:config.vault,notes:config.notes,attachments:config.attachments},sync:summary,translation:{...publicLLM(llm),...translations.summary()},telegram:{enabled:telegram.enabled,chatId:telegram.chatId,hasToken:!!telegram.token,lastError:notifier.lastError},nextCheckAt:Number.isFinite(nextRun)&&nextRun?new Date(nextRun).toISOString():null}), configureTelegram:async (action,form)=>{
+    const server=setupServer({port,runLogs,restart,status:()=>({configured:!!request,running,intervalSeconds:config.intervalSeconds,destination:join(config.vault,config.notes),output:{vault:config.vault,notes:config.notes,attachments:config.attachments},clipper:clipper.status(),sync:summary,translation:{...publicLLM(llm),...translations.summary()},telegram:{enabled:telegram.enabled,chatId:telegram.chatId,hasToken:!!telegram.token,lastError:notifier.lastError},nextCheckAt:Number.isFinite(nextRun)&&nextRun?new Date(nextRun).toISOString():null}), configureClipper:async form=>{
+      if(running)throw new Error('SYNC_BUSY');
+      if(outputBlocked)throw new Error('OUTPUT_CHANGE_RECOVERY_REQUIRED');
+      configuring=true;
+      try{await clipper.configure(form);nextClip=0;}finally{configuring=false;}
+    }, configureTelegram:async (action,form)=>{
       if(action==='test') {
         await sendTelegramMessage(telegram, 'X 书签同步测试通知\nTelegram 通知配置可用。');
         return;
@@ -104,6 +123,7 @@ try {
       configuring=true;
       try {
         const candidate=outputFromForm(form,config);
+        if(clipper.active()&&candidate.vault===config.vault)checkClipFolders(candidate,clipper.status());
         await saveOutputChange(dir,candidate);
         config=candidate;destination=destinationFor(config);
         translations=await createTranslationQueue({stateDir:dir,...config,getConfig:()=>llm});
@@ -183,7 +203,13 @@ try {
     await new Promise((res,rej)=>{server.once('error',rej);server.listen(port,'127.0.0.1',res);});
     console.log(`本机配置与状态：http://127.0.0.1:${port}`);
     console.log(`输出目录：${join(config.vault,config.notes)}；首次只建基线，不导入历史。`);
-    const timer=setInterval(()=>{if(!running&&!stopped&&(request||llm.enabled)&&Date.now()>=nextRun) activePromise=run();},1000);
+    // Serialise both sources with the translation queue, but never poll X
+    // on the faster directory schedule or require X credentials for clipping.
+    const timer=setInterval(()=>{
+      if(running||stopped||configuring||outputBlocked)return;
+      if((request||llm.enabled)&&Date.now()>=nextRun)activePromise=run();
+      else if(clipper.active()&&Date.now()>=nextClip)activePromise=run(true);
+    },1000);
     const shutdown=async (restarting=false)=>{
       if(stopped)return;
       stopped=true;

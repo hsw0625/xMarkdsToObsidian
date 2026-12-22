@@ -38,7 +38,7 @@ export function translationUI(info,csrf) {
     <label>reasoning_effort（OpenAI 兼容，可选）<input name="reasoningEffort" maxlength="32" pattern="[a-zA-Z0-9](?:[a-zA-Z0-9_]|-){0,31}" value="${esc(p.reasoningEffort)}" placeholder="例如 low，留空使用接口默认值"></label>
     ${p.id?'<label class="wide"><input type="checkbox" name="clearKey"> 清除已保存的密钥（仅本机免密服务可用）</label>':''}
     </div><button type="submit">${p.id?'保存修改':'添加服务'}</button>`;
-  return `<section><h2>中文翻译</h2><p>保存原文后，另存中文译文，附原文链接与可展开的原文对照。中文原文直接添加摘要；其他语言翻译时同步生成中文摘要，置于正文前。</p>
+  return `<section><h2>中文翻译</h2><p>保存原文后，另存中文译文，附原文链接与可展开的原文对照。中文原文直接添加摘要，其他语言翻译时同步生成摘要。自动提取 3～5 个主题标签，保留已有标签，原文和译文共用主题标签。</p>
   <p>${config.enabled?'已启用':'未启用'} · 待处理 ${config.pending||0} · 已完成 ${config.completed||0} · 重试中 ${config.retrying||0}</p>
   ${(config.errors||[]).length?`<p class="error">${esc(config.errors.join(' · '))}</p>`:''}
   ${form('settings',`<label>首选服务<select name="activeProvider"><option value="">请选择</option>${config.providers.map(p=>`<option value="${esc(p.id)}" ${p.id===config.activeProvider?'selected':''}>${esc(p.name)} · ${esc(p.model)}</option>`).join('')}</select></label><p><label><input name="enabled" type="checkbox" ${config.enabled?'checked':''}> 启用自动摘要与翻译（失败时依次发送给后续服务，按各服务规则计费）</label></p>

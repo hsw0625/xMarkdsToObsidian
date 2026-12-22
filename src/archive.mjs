@@ -26,7 +26,7 @@ export function imageExtension(bytes) {
   if (bytes.subarray(4,8).toString() === 'ftyp' && ['avif','avis'].includes(bytes.subarray(8,12).toString())) return 'avif';
   throw new Error('Image signature not recognized (possibly an HTML error response)');
 }
-export async function archive(item, { vault = 'output/vault', notes = 'Inbox/X', attachments = 'attachments/x', tags = ['X收藏'], fetchImage = download, requireAllImages = false, reportDir = defaultReportDir } = {}) {
+export async function archive(item, { vault = 'output/vault', notes = 'Inbox/X', attachments = 'attachments/x', tags = ['X收藏'], fetchImage = download, requireAllImages = false, reportDir = defaultReportDir, beforePublish } = {}) {
   const notesDir = inVault(vault, notes);
   const mediaDir = inVault(vault, join(attachments, item.id));
   const existing=await findNote(notesDir,item.id);
@@ -34,7 +34,7 @@ export async function archive(item, { vault = 'output/vault', notes = 'Inbox/X',
   await Promise.all([notesDir, mediaDir].map(d => mkdir(d, { recursive: true })));
   let markdown = item.markdown;
   const media = [];
-  for (const { url } of [...new Map(item.images.map(i => [i.url, i])).values()]) {
+  for (const { url, marker, fallback } of [...new Map(item.images.map(i => [i.url, i])).values()]) {
     try {
       const { bytes, mime } = await fetchImage(url);
       if (!mime.startsWith('image/')) throw new Error('Response is not an image');
@@ -42,18 +42,23 @@ export async function archive(item, { vault = 'output/vault', notes = 'Inbox/X',
       const path = join(mediaDir, `${hash.slice(0,16)}.${imageExtension(bytes)}`);
       try { await publish(path, bytes); } catch (e) { if (e.code !== 'EEXIST') throw e; }
       const link = relative(notesDir, path).split(sep).map(encodeURIComponent).join('/');
-      markdown = markdown.split(`](${url})`).join(`](${link})`);
+      markdown = markdown.split(`](${marker || url})`).join(`](${link})`);
       media.push({ url, path: relative(resolve(vault), path), sha256: hash, bytes: bytes.length, status: 'saved' });
-    } catch (e) { media.push({ url, status: 'failed', error: e.message }); }
+    } catch (e) {
+      if (marker) markdown = markdown.replaceAll(marker,()=>fallback || url);
+      media.push({ url, status: 'failed', error: marker ? 'IMAGE_UNAVAILABLE' : e.message });
+    }
   }
   if (requireAllImages && media.some(m => m.status === 'failed')) throw new Error('MEDIA_INCOMPLETE: retry before publishing the reading note');
   const metadata = {
-    tags, source: item.source, created: new Date().toISOString(), aliases: [item.title],
+    ...item.properties,
+    tags, source: item.source, created: item.properties?.created || new Date().toISOString(), aliases: [...new Set([item.title,...(item.properties?.aliases || [])])],
     author: item.author, archive_id:item.id, ...(item.isX ? { tweet_id: item.id } : {}), content_type: item.kind,
     original_language: item.language, translation_status: item.language === 'zh' ? 'not-needed' : 'pending',
     extraction_status: item.extractionStatus, media_status: media.some(m => m.status === 'failed') ? 'partial' : 'complete',
   };
   const content = `---\n${YAML.stringify(metadata)}---\n\n# ${item.title.replace(/[\r\n]/g, ' ')}\n\n${markdown}\n`;
+  await beforePublish?.();
   const published=await publishNamedNote(notesDir,item.title,item.id,content);
   if(published.status==='skipped-existing')return published;
   const {notePath}=published;
