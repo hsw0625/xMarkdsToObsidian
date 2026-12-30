@@ -89,7 +89,7 @@ async function snapshot(file){
 
 export async function createClipper({stateDir,getConfig,enqueue,fetchImage,now=Date.now}){
   const path=join(stateDir,'clipper.json');
-  let state=await readJSON(path,structuredClone(defaults)),lastScan=null,lastError=null;
+  let state=await readJSON(path,structuredClone(defaults)),lastScan=null,lastError=null,errorAt=null;
   if(state.version!==1||!state.files||!Array.isArray(state.seen))fail('CLIP_STATE_INVALID');
   const save=async next=>{await atomicJSON(path,next);state=next;};
   const active=()=>state.enabled&&getConfig().vault===state.vault;
@@ -137,7 +137,7 @@ export async function createClipper({stateDir,getConfig,enqueue,fetchImage,now=D
         reportDir:join(stateDir,'reports'),beforePublish:verify});
     }
     await enqueue(result.notePath,originalFolder);
-    return {status:'archived',failedImages:result.images?.filter(i=>i.status==='failed').length||0};
+    return {status:'archived',id:item.id,title:item.title,completedAt:new Date(now()).toISOString(),failedImages:result.images?.filter(i=>i.status==='failed').length||0};
   }
 
   async function scan(){
@@ -154,10 +154,11 @@ export async function createClipper({stateDir,getConfig,enqueue,fetchImage,now=D
         if(previous&&previous.status!=='pending')continue;
         const file=join(input,name);
         const entry=previous;
+        const started=now();
         try{
           const {text,digest}=await snapshot(file);
           if(!entry||entry.digest!==digest){
-            files[name]={status:'pending',digest,since:now(),attempts:0};
+            files[name]={status:'pending',digest,since:now(),attempts:0,failures:entry?.failures};
             dirty=true;continue;
           }
           if(now()-entry.since<clipInterval||entry.nextAttempt>now()||budget<=0)continue;
@@ -168,6 +169,8 @@ export async function createClipper({stateDir,getConfig,enqueue,fetchImage,now=D
             files[name]=await importClip(item,input,config,async()=>{
               if((await snapshot(file)).digest!==digest)fail('CLIP_CHANGED');
             });
+            files[name].archiveMs=now()-started;
+            files[name].failures=entry.failures;
             seen.add(item.id);
           }
           dirty=true;
@@ -176,7 +179,8 @@ export async function createClipper({stateDir,getConfig,enqueue,fetchImage,now=D
             files[name]={status:'duplicate'};dirty=true;continue;
           }
           const attempts=(entry?.attempts||0)+1;
-          files[name]={...entry,status:'pending',attempts,error:safeError(e),nextAttempt:now()+Math.min(3600000,30000*2**Math.min(attempts-1,7))};
+          const failures=[...(entry?.failures||[]),{time:new Date(now()).toISOString(),error:safeError(e),ms:now()-started}].slice(-8);
+          files[name]={...entry,status:'pending',attempts,failures,error:safeError(e),nextAttempt:now()+Math.min(3600000,30000*2**Math.min(attempts-1,7))};
           dirty=true;
         }
       }
@@ -189,7 +193,7 @@ export async function createClipper({stateDir,getConfig,enqueue,fetchImage,now=D
       }
       if(dirty)await save({...state,files,seen:[...seen]});
       lastScan=new Date(now()).toISOString();lastError=null;
-    }catch(e){lastError=safeError(e);}
+    }catch(e){lastError=safeError(e);errorAt=new Date(now()).toISOString();}
   }
   function status(){
     const all=Object.values(state.files),count=s=>all.filter(e=>e.status===s).length;
@@ -198,5 +202,12 @@ export async function createClipper({stateDir,getConfig,enqueue,fetchImage,now=D
       failedImages:all.reduce((sum,e)=>sum+(e.failedImages||0),0),lastScan,
       errors:[...new Set([lastError,state.enabled&&!active()?'CLIP_VAULT_CHANGED':null,...all.map(e=>e.error)].filter(Boolean))]};
   }
-  return {active,configure,scan,status};
+  function logEntries(){
+    return Object.entries(state.files).filter(([,f])=>f.completedAt||f.failures?.length).map(([name,f])=>({
+      id:f.id, title:f.title||basename(name,'.md'), completedAt:f.completedAt, archiveMs:f.archiveMs,
+      failures:f.failures, failedImages:f.failedImages, source:'clip',
+    }));
+  }
+  const logStatus=()=>({...status(),directoryError:lastError,errorAt});
+  return {active,configure,scan,status,logEntries,logStatus};
 }

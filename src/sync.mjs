@@ -61,13 +61,16 @@ export async function synchronize({ statePath, scope, destination, fetchPage, pr
   if (state.phase === 'watching' && !baselineFinished) {
     const due = Object.values(state.jobs).filter(j => j.status === 'pending' && j.nextAttemptAt <= now()).slice(0, maxJobs);
     for (const job of due) {
+      const started = now();
       try {
         const result = await processItem(job);
         if (!['saved','skipped-existing'].includes(result?.status)) throw new Error('ARCHIVE_INCOMPLETE');
         job.status = 'done'; job.completedAt = new Date(now()).toISOString(); job.notePath = result.notePath;
+        job.archiveMs = now()-started; job.reused = result.status==='skipped-existing';
         job.lastError = null;
       } catch (error) {
         job.attempts++; job.lastError = safeError(error);
+        job.failures = [...(job.failures||[]), {time:new Date(now()).toISOString(),error:job.lastError,ms:now()-started}].slice(-8);
         job.nextAttemptAt = now() + Math.min(3600000, 60000 * 2 ** Math.min(job.attempts - 1, 6));
       }
       await save();

@@ -9,7 +9,7 @@ import { emptyLLM, publicLLM, providerFromForm, requestTranslation, moveProvider
 import { createTranslationQueue } from './translation-queue.mjs';
 import { outputFromForm, destinationFor, saveOutputChange, recoverOutputChange } from './output-config.mjs';
 import { createTelegramNotifier, emptyTelegram, sendTelegramMessage, telegramFromForm } from './telegram.mjs';
-import { readRecentSync } from './run-logs.mjs';
+import { readRecentSync, readFigureReports } from './run-logs.mjs';
 import { isManagedService } from './service-identity.mjs';
 import { createClipper, checkClipFolders, clipInterval } from './clipper.mjs';
 
@@ -46,6 +46,7 @@ try {
   const run=async (clipOnly=false) => {
     if(running||configuring||outputBlocked||stopped) return;
     running=true;
+    const checkBookmarks = !clipOnly && !!request && !discoveryPaused;
     try {
       if(clipper.active()&&Date.now()>=nextClip){
         await clipper.scan();
@@ -55,7 +56,7 @@ try {
         if(llm.enabled&&translations.summary().pending)await translations.run();
         return;
       }
-      if(request&&!discoveryPaused) {
+      if(checkBookmarks) {
         summary=await synchronize({
           statePath, scope:request.scope, destination, fetchPage:createSource(request),
           processItem, maxPages:config.maxPages, maxJobs:config.maxJobs,
@@ -74,7 +75,7 @@ try {
     discoveryPaused=needsSetup;
     const delay=errors?Math.max(config.intervalSeconds,Math.min(3600,60*2**Math.min(errors,6))):(summary.scanInProgress?30:config.intervalSeconds);
     nextRun=needsSetup&&!llm.enabled&&!notifier.hasPending?Infinity:Date.now()+delay*1000;
-    console.log(JSON.stringify({time:new Date().toISOString(),...summary,nextCheckAt:Number.isFinite(nextRun)?new Date(nextRun).toISOString():null}));
+    console.log(JSON.stringify({time:new Date().toISOString(),checkBookmarks,...summary,nextCheckAt:Number.isFinite(nextRun)?new Date(nextRun).toISOString():null}));
   };
   if(values.once) {
     if(!request&&!clipper.active()) throw new Error('SETUP_REQUIRED: run npm run watch and open http://127.0.0.1:8765');
@@ -90,11 +91,16 @@ try {
       });
     } : undefined;
     const runLogs = async () => {
-      const [sync, failures] = await Promise.all([
+      const [sync, jobs, figures, bookmarks] = await Promise.all([
         readRecentSync(dir).catch(() => null),
-        translations.recentFailures(),
+        translations.recentJobs(), readFigureReports(dir), readJSON(statePath,null).catch(()=>false),
       ]);
-      return { sync: sync || [], syncUnavailable: sync === null, failures };
+      return {
+        sync:sync||[], syncUnavailable:sync===null, jobs, figures,
+        archives:[...Object.values(bookmarks?.jobs||{}),...clipper.logEntries()],
+        clipper:clipper.logStatus(), lastScanAt:summary.lastScanAt, running, configured:!!request,
+        archiveUnavailable:bookmarks===false,
+      };
     };
     const server=setupServer({port,runLogs,restart,status:()=>({configured:!!request,running,intervalSeconds:config.intervalSeconds,destination:join(config.vault,config.notes),output:{vault:config.vault,notes:config.notes,attachments:config.attachments},clipper:clipper.status(),sync:summary,translation:{...publicLLM(llm),...translations.summary()},telegram:{enabled:telegram.enabled,chatId:telegram.chatId,hasToken:!!telegram.token,lastError:notifier.lastError},nextCheckAt:Number.isFinite(nextRun)&&nextRun?new Date(nextRun).toISOString():null}), configureClipper:async form=>{
       if(running)throw new Error('SYNC_BUSY');

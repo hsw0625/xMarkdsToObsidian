@@ -49,7 +49,7 @@ export function setupServer({ port, status, configure, configureTranslation, con
     }
     if (req.method === 'GET' && req.url === '/logs' && runLogs) {
       try {
-        const page = renderRunLogs(await runLogs());
+        const page = renderRunLogs(await runLogs(),scriptNonce);
         res.setHeader('Content-Type','text/html; charset=utf-8');
         return res.end(page);
       } catch {
